@@ -42,10 +42,14 @@ if (forwardedNumbers.includes(memberPhone) || memberPhone === shieldNumber) {
 
 const { guardianNames = [], ...rest } = seed.member;
 const hash = (v?: string) => (v ? sha256Hex(v) : undefined);
-// PINs are short, so they get salted scrypt; the dashboard token is long and random, so SHA-256 is enough.
+// PINs are short, so they get salted scrypt keyed with the server-side pepper (PIN_PEPPER, also in
+// SSM as pin_pepper). The dashboard token is long and random, so SHA-256 is enough.
+const pepper = process.env.PIN_PEPPER ?? "";
+if (!pepper) console.warn("warning: PIN_PEPPER not set, so PIN hashes are salted but not peppered");
+else if (pepper.length < 32) console.warn("warning: PIN_PEPPER should be a long random string (e.g. openssl rand -hex 32)");
 const pinHash = (v?: string) => {
   const d = v?.replace(/\D/g, "");
-  return d ? hashPin(d) : undefined;
+  return d ? hashPin(d, pepper) : undefined;
 };
 const member: Member = {
   ...rest,

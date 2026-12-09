@@ -14,6 +14,7 @@ Object.assign(process.env, {
   TWILIO_ACCOUNT_SID: "AC_test",
   ANTHROPIC_API_KEY: "sk-test",
   DASHBOARD_TOKEN: "dash-token",
+  PIN_PEPPER: "e2e-pepper-0123456789abcdef0123456789abcdef",
   TABLE_NAME: "guardline-test",
   WS_URL,
   WS_CALLBACK_URL: "https://ws999.execute-api.us-east-1.amazonaws.com/dev",
@@ -186,8 +187,8 @@ const baseMember = {
   protectionEnabled: true,
   country: "65",
   dashboardTokenHash: sha256Hex("dash-token"),
-  guardianPinHash: hashPin(PIN),
-  memberPinHash: hashPin("2468"),
+  guardianPinHash: hashPin(PIN, process.env.PIN_PEPPER),
+  memberPinHash: hashPin("2468", process.env.PIN_PEPPER),
 };
 
 before(async () => {

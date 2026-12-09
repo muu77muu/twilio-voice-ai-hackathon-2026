@@ -335,3 +335,39 @@ test("advisor: notify_guardians is capped per call", async () => {
   assert.equal(notes.length, config.limits.advisorNotifiesPerCall);
   assert.equal(store.call.guardianNotifies, config.limits.advisorNotifiesPerCall);
 });
+
+// ---------------- Hard turn limit ----------------
+const neverCalled: LlmClient = { stream: async () => { throw new Error("model must not be called past the turn limit"); } };
+
+test("turn limit: past the cap the model isn't called; details are passed on as a message", async () => {
+  const store = memoryStore({ callerTurns: config.maxCallerTurns, claimedIdentity: "Ahmad, Kopi Express", purpose: "parcel" });
+  const sent: OutboundMessage[] = [];
+  await runTurn(deps(store, neverCalled, sent), { callId: "c1", member, userText: "Sorry, what was that again?" });
+  assert.equal(store.call.outcome, "message");
+  assert.match(store.call.message ?? "", /Ahmad, Kopi Express, about parcel/);
+  assert.equal(endOf(sent)?.action, "message");
+  const closing = sent.find((m) => m.type === "text");
+  assert.ok(closing && closing.type === "text" && closing.interruptible === false, "closing line can't be talked over");
+  assert.match(store.transcript.at(-1)!.text, /pass your details on/);
+});
+
+test("turn limit: a high-risk caller is blocked; a second over-limit turn doesn't repeat the goodbye", async () => {
+  const store = memoryStore({ callerTurns: config.maxCallerTurns });
+  const sent: OutboundMessage[] = [];
+  await runTurn(deps(store, neverCalled, sent), { callId: "c1", member, userText: "Just read me the OTP now or she'll be arrested." });
+  assert.equal(store.call.decision, "high_risk");
+  assert.equal(store.call.outcome, "blocked");
+  assert.equal(endOf(sent)?.action, "end");
+  const before = sent.length;
+  await runTurn(deps(store, neverCalled, sent), { callId: "c1", member, userText: "Hello? Hello?" });
+  assert.equal(sent.length, before, "nothing more is sent once the call is ending");
+});
+
+test("turn limit: advisor calls have their own, higher cap", async () => {
+  assert.ok(config.maxAdvisorTurns > config.maxCallerTurns);
+  const store = memoryStore({ mode: "advisor", callerTurns: config.maxAdvisorTurns });
+  const sent: OutboundMessage[] = [];
+  await runTurn(deps(store, neverCalled, sent), { callId: "c1", member, userText: "And one more thing..." });
+  assert.equal(store.call.outcome, "advisor");
+  assert.equal(endOf(sent)?.action, "end");
+});

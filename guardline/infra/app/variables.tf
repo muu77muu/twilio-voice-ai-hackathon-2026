@@ -127,3 +127,15 @@ variable "rate_limits" {
   type        = map(number)
   default     = {}
 }
+
+variable "max_caller_turns" {
+  description = "Hard limit on caller turns in a screening call; past it the call is wrapped up without the model."
+  type        = number
+  default     = 8
+}
+
+variable "max_advisor_turns" {
+  description = "Hard limit on turns in an advisor call (the protected person calling for advice)."
+  type        = number
+  default     = 20
+}

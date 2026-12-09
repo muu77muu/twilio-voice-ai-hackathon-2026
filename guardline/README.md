@@ -84,6 +84,7 @@ Create environment **`dev`** (and `prod` if you want) under *Settings → Enviro
 | Secret | `ANTHROPIC_API_KEY` | unless using Bedrock |
 | Secret | `DASHBOARD_TOKEN` | this family's dashboard token, any long random string (`openssl rand -hex 16`); stored hashed |
 | Secret | `GUARDIAN_PHONES` | comma-separated E.164 numbers that get alerts |
+| Secret | `PIN_PEPPER` | long random string (`openssl rand -hex 32`), stored in SSM, never in the database. Mixed into every PIN hash so a database leak alone can't be brute-forced. Changing it requires a full deploy (the seed stage re-hashes the PINs) |
 | Secret | `GUARDIAN_PIN` | 6-digit family PIN for `TRUST`/`BLOCK`/`REMOVE`/`PAUSE`/`RESUME`. Both PINs are stored as salted scrypt hashes; the seed stage (run on every deploy) rewrites any older SHA-256 hashes |
 | Secret | `MEMBER_PIN` | 4–8 digit PIN the member types on the keypad (then `#`) or says before advisor mode reads out call history. Checked by code and redacted, so it never reaches Claude, the transcript or the dashboard |
 | Secret | `MEMBER_PHONE` | the member's **private** ring-through number (only Guardline dials it). Leave empty for the judge demo (with `DEMO_MODE=true`) so "connect" is simulated. With demo mode off and no number, callers can only leave a message |
@@ -91,7 +92,9 @@ Create environment **`dev`** (and `prod` if you want) under *Settings → Enviro
 | Secret | `MEMBER_PUBLIC_NUMBERS` | optional: old public numbers that forward all calls to Guardline |
 | Secret | `HARBOUR_BANK_VERIFY_PHONE` | optional: a teammate's phone acting as the fictional bank's official line, so the verification callback really rings. Empty = simulated desk in demo mode; otherwise the claim is reported as unconfirmed |
 
-Optional variables: `LLM_PROVIDER`, `LLM_MODEL` (default `claude-haiku-5-5`; on Bedrock use a Bedrock model / inference-profile ID), `DEMO_MODE`, `DEFAULT_MEMBER_ID`, `ALERT_LEVEL`, `SUPPORTED_LANGUAGES` (e.g. `en-US,zh-CN`), `TTS_PROVIDER`, `TTS_VOICE`, `TURN_DETECTION`, `ENABLE_LOOKUP`, `DYNAMODB_BILLING_MODE`, `RATE_LIMITS`, `TF_VERSION`, `PROJECT`.
+Optional variables: `LLM_PROVIDER`, `LLM_MODEL` (default `claude-haiku-5-5`; on Bedrock use a Bedrock model / inference-profile ID), `DEMO_MODE`, `DEFAULT_MEMBER_ID`, `ALERT_LEVEL`, `SUPPORTED_LANGUAGES` (e.g. `en-US,zh-CN`), `TTS_PROVIDER`, `TTS_VOICE`, `TURN_DETECTION`, `ENABLE_LOOKUP`, `DYNAMODB_BILLING_MODE`, `RATE_LIMITS`, `MAX_CALLER_TURNS` (default 8), `MAX_ADVISOR_TURNS` (default 20), `TF_VERSION`, `PROJECT`.
+
+**Turn limits are enforced in code.** Past the limit the model isn't called again: a fixed closing line plays (it can't be talked over) and the call ends as a message, a block or a pending verification, depending on its state.
 
 **Abuse and cost limits** (defaults; override any subset with the variable `RATE_LIMITS`, a JSON object such as `{"callsPerCallerHour":10}`):
 

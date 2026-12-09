@@ -1,6 +1,47 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { hashPin, pinMatches, sha256Hex, tokenMatches } from "../src/lib/hash.js";
+import { hashPin, pepperId, pinMatches, sha256Hex, tokenMatches, type PepperSource } from "../src/lib/hash.js";
+import { getSecrets, resetSecretsCache } from "../src/lib/config.js";
+
+// ---------------- Pepper ----------------
+const PEPPER = "a".repeat(64);
+const source = (pepper: string | undefined): PepperSource => async (id) => (pepper && pepperId(pepper) === id ? pepper : undefined);
+
+test("peppered hashes record the pepper fingerprint and need the pepper to verify", async () => {
+  const h = hashPin("2468", PEPPER);
+  assert.ok(h.startsWith(`scryptp$${pepperId(PEPPER)}$16384$8$1$`));
+  assert.equal(await pinMatches("2468", h, source(PEPPER)), true);
+  assert.equal(await pinMatches("1357", h, source(PEPPER)), false);
+  assert.equal(await pinMatches("2468", h, source(undefined)), false, "a database dump alone isn't enough");
+  assert.equal(await pinMatches("2468", h, source("b".repeat(64))), false, "a different pepper doesn't match");
+});
+
+test("the pepper really changes the hash (not just the label)", async () => {
+  const peppered = hashPin("2468", PEPPER);
+  const unpepperedEquivalent = ["scrypt", ...peppered.split("$").slice(2)].join("$");
+  assert.equal(await pinMatches("2468", unpepperedEquivalent), false);
+});
+
+test("unpeppered scrypt hashes still verify (no pepper configured yet)", async () => {
+  assert.equal(await pinMatches("2468", hashPin("2468"), source(undefined)), true);
+});
+
+test("a warm Lambda with a stale cached pepper reloads secrets instead of failing", async () => {
+  const saved = { ...process.env };
+  try {
+    process.env.TWILIO_AUTH_TOKEN = "test"; // use env secrets instead of SSM
+    process.env.PIN_PEPPER = "old-pepper-".padEnd(40, "x");
+    resetSecretsCache();
+    await getSecrets(); // this "container" caches the old pepper
+    const fresh = "new-pepper-".padEnd(40, "y");
+    process.env.PIN_PEPPER = fresh; // rotated after the secrets were cached
+    assert.equal(await pinMatches("2468", hashPin("2468", fresh)), true);
+    assert.equal((await getSecrets()).pinPepper, fresh);
+  } finally {
+    process.env = saved;
+    resetSecretsCache();
+  }
+});
 
 test("hashPin produces salted scrypt hashes", () => {
   const a = hashPin("2468");

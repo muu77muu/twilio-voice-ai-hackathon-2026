@@ -93,6 +93,14 @@ export async function runTurn(deps: SessionDeps, args: { callId: string; member:
     await store.updateCall(callId, pick(call));
   }
 
+  // Hard turn limit, enforced in code (the prompt only asks the model to wrap up). Past it the
+  // model isn't called again: a fixed closing line plays and the call is handed off.
+  const cap = isAdvisor ? config.maxAdvisorTurns : config.maxCallerTurns;
+  if (turn > cap) {
+    if (!call.handoff) await forceWrapUp(deps, call, member, cap); // already ending: don't repeat the goodbye
+    return;
+  }
+
   // --- interruption / superseded-turn detection (cheap polling of the call record) ---
   let stopped = false;
   const controller = new AbortController();
@@ -454,4 +462,44 @@ export async function applyPinResult(
     await deps.store.updateCall(callId, { awaitingPin: false });
     await deps.notifyGuardians(member, LOCK_ALERT.member(member.firstName, config.appName)).catch(() => {});
   }
+}
+
+/**
+ * Ends a call that has gone past its turn limit, without the model. The outcome follows the
+ * call's state: high risk is blocked, a pending verification stays pending, otherwise the
+ * caller's details are passed on as a message.
+ */
+async function forceWrapUp(deps: SessionDeps, call: CallRecord, member: Member, cap: number): Promise<void> {
+  const { store, sender } = deps;
+  let line: string;
+  let handoff: Handoff;
+  let outcome: Outcome;
+  const patch: Partial<CallRecord> = {};
+
+  if (call.mode === "advisor") {
+    line = `We've been talking for a while, so I'll let you go now. If you're still worried, please call your family or ${config.officialHotline}. Goodbye.`;
+    handoff = { action: "end", callId: call.callId, reason: "turn_limit" };
+    outcome = "advisor";
+  } else if (call.decision === "high_risk") {
+    line = `I'm not able to help with that. Genuine organisations can contact ${member.firstName} through official channels. Goodbye.`;
+    handoff = { action: "end", callId: call.callId, reason: "turn_limit" };
+    outcome = "blocked";
+  } else if (call.verification && ["pending", "handed_to_member"].includes(call.verification.status)) {
+    line = `Thanks for your patience. We'll confirm this through official channels and ${member.firstName}'s family will be told the result. Goodbye.`;
+    handoff = { action: "end", callId: call.callId, reason: "turn_limit" };
+    outcome = "verifying";
+  } else {
+    line = `Thanks for your patience. I'll pass your details on to ${member.firstName}. If it's important, they'll get back to you. Goodbye.`;
+    handoff = { action: "message", callId: call.callId, reason: "turn_limit" };
+    outcome = "message";
+    const who = [call.claimedIdentity, call.purpose && `about ${call.purpose}`].filter(Boolean).join(", ");
+    patch.message = call.message ?? `Call ended after ${cap} turns without a clear outcome${who ? `: ${who}` : ""}.`;
+  }
+
+  // Not interruptible: the closing line must be heard in full.
+  await sender.send({ type: "text", token: line, last: true, interruptible: false });
+  const sk = await store.appendTranscript(call.callId, { role: "assistant", text: line, ts: Date.now() });
+  await store.updateCall(call.callId, { ...patch, handoff, outcome, lastAssistantSk: sk, completedTurnId: call.activeTurnId });
+  await deps.sleep(estimateSpeechMs(line));
+  await sender.send({ type: "end", handoffData: JSON.stringify(handoff) });
 }

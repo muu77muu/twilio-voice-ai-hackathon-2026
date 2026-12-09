@@ -54,7 +54,9 @@ export const config = {
   ttsProvider: env("TTS_PROVIDER", ""),
   ttsVoice: env("TTS_VOICE", ""),
   turnDetection: env("TURN_DETECTION", "false") === "true",
+  /** Hard limits on caller turns per call (screening) and per advisor call (the member). */
   maxCallerTurns: num("MAX_CALLER_TURNS", 8),
+  maxAdvisorTurns: num("MAX_ADVISOR_TURNS", 20),
   /** Abuse / cost limits. Override any subset with RATE_LIMITS='{"callsPerCallerHour":10}'. */
   limits: { ...DEFAULT_LIMITS, ...jsonNumbers("RATE_LIMITS") },
 };
@@ -64,6 +66,8 @@ export interface Secrets {
   twilioAuthToken: string;
   anthropicApiKey: string;
   dashboardToken: string;
+  /** Server-side secret mixed into PIN hashes, so a database leak alone can't be brute-forced. */
+  pinPepper: string;
 }
 
 let secretsPromise: Promise<Secrets> | undefined;
@@ -83,6 +87,11 @@ export function getSecrets(): Promise<Secrets> {
   return secretsPromise;
 }
 
+/** Forces the next getSecrets() to reload (e.g. a warm Lambda that cached secrets before a pepper change). */
+export function resetSecretsCache(): void {
+  secretsPromise = undefined;
+}
+
 async function loadSecrets(): Promise<Secrets> {
   // Local/test override.
   if (process.env.TWILIO_AUTH_TOKEN) {
@@ -91,6 +100,7 @@ async function loadSecrets(): Promise<Secrets> {
       twilioAuthToken: process.env.TWILIO_AUTH_TOKEN ?? "",
       anthropicApiKey: process.env.ANTHROPIC_API_KEY ?? "",
       dashboardToken: process.env.DASHBOARD_TOKEN ?? "",
+      pinPepper: process.env.PIN_PEPPER ?? "",
     };
   }
   const ssm = new SSMClient({});
@@ -114,6 +124,7 @@ async function loadSecrets(): Promise<Secrets> {
     twilioAuthToken: values["twilio_auth_token"] ?? "",
     anthropicApiKey: values["anthropic_api_key"] ?? "",
     dashboardToken: values["dashboard_token"] ?? "",
+    pinPepper: values["pin_pepper"] ?? "",
   };
 }
 

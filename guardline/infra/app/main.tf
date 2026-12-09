@@ -70,6 +70,8 @@ locals {
     TTS_VOICE            = var.tts_voice
     TURN_DETECTION       = tostring(var.turn_detection)
     RATE_LIMITS          = jsonencode(var.rate_limits)
+    MAX_CALLER_TURNS     = tostring(var.max_caller_turns)
+    MAX_ADVISOR_TURNS    = tostring(var.max_advisor_turns)
     NODE_OPTIONS         = "--enable-source-maps"
   }
 }

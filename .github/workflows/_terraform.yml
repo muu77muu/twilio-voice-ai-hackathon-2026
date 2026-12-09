@@ -81,6 +81,8 @@ jobs:
           ENABLE_LOOKUP: ${{ vars.ENABLE_LOOKUP }}
           DYNAMODB_BILLING_MODE: ${{ vars.DYNAMODB_BILLING_MODE }}
           RATE_LIMITS: ${{ vars.RATE_LIMITS }}
+          MAX_CALLER_TURNS: ${{ vars.MAX_CALLER_TURNS }}
+          MAX_ADVISOR_TURNS: ${{ vars.MAX_ADVISOR_TURNS }}
         run: |
           set_var() { [ -n "$2" ] && echo "TF_VAR_$1=$2" >> "$GITHUB_ENV" || true; }
           set_var llm_provider "$LLM_PROVIDER"
@@ -95,6 +97,8 @@ jobs:
           set_var billing_mode "$DYNAMODB_BILLING_MODE"
           # JSON object, e.g. {"callsPerCallerHour":10}
           set_var rate_limits "$RATE_LIMITS"
+          set_var max_caller_turns "$MAX_CALLER_TURNS"
+          set_var max_advisor_turns "$MAX_ADVISOR_TURNS"
           if [ -n "$SUPPORTED_LANGUAGES" ]; then
             # "en-US,zh-CN" -> ["en-US","zh-CN"]
             echo "TF_VAR_supported_languages=$(jq -cn --arg s "$SUPPORTED_LANGUAGES" '$s|split(",")|map(gsub("^\\s+|\\s+$";""))')" >> "$GITHUB_ENV"

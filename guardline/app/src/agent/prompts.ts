@@ -64,7 +64,8 @@ ${VOICE_STYLE}`;
 /** Per-turn dynamic context, placed after the cacheable static prompt. */
 export function callContext(call: CallRecord, member: Member, turn: number): string {
   if (call.mode === "advisor") {
-    return `\n\nCall context: ${member.firstName} is calling from their own phone. PIN ${call.pinVerified ? "confirmed" : "not confirmed yet"}. Turn ${turn}.`;
+    const wrap = turn >= config.maxAdvisorTurns - 1 ? " Start wrapping up: give one clear next step and say goodbye." : "";
+    return `\n\nCall context: ${member.firstName} is calling from their own phone. PIN ${call.pinVerified ? "confirmed" : "not confirmed yet"}. Turn ${turn} of at most ${config.maxAdvisorTurns}.${wrap}`;
   }
   const ev = call.evidence.map((e) => `- [${e.kind}] ${e.text}`).join("\n");
   const lines = [

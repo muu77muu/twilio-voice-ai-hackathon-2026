@@ -4,7 +4,8 @@ import { config } from "../lib/config.js";
 import { claude } from "../lib/llm.js";
 import { relaySender } from "../lib/relay.js";
 import { notifyGuardians } from "../lib/notify.js";
-import { runTurn, type SessionDeps } from "../agent/session.js";
+import { applyPinResult, runTurn, type SessionDeps } from "../agent/session.js";
+import { attemptPin, pinMarker } from "../agent/pin.js";
 import { advisorGreeting } from "../agent/prompts.js";
 
 /** Messages ConversationRelay sends us. */
@@ -83,6 +84,25 @@ async function handle(event: APIGatewayProxyWebsocketEventV2): Promise<APIGatewa
     }
 
     case "dtmf": {
+      // Keypad PIN entry (advisor mode): digits are buffered as separate items, '#' submits.
+      // The digits are checked by code and never reach the transcript or the model.
+      if (/^[0-9#]$/.test(msg.digit)) {
+        const call = await db.getCall(callId, true);
+        if (!call || call.mode !== "advisor" || call.handoff) return ok;
+        if (msg.digit !== "#") {
+          await db.putDtmfDigit(callId, msg.digit);
+          return ok;
+        }
+        const digits = await db.takeDtmfDigits(callId);
+        const member = digits && (await db.getMember(call.memberId));
+        if (!member) return ok;
+        const d = deps(connectionId);
+        const result = await attemptPin(db, member.memberId, "member", [digits], member.memberPinHash);
+        await applyPinResult(d, callId, member, result);
+        // Let the agent carry on naturally (e.g. read out the recent calls once confirmed).
+        await runTurn(d, { callId, member, userText: pinMarker(result).replace("PIN entered", "PIN entered on keypad") });
+        return ok;
+      }
       // Demo shortcut: '*' switches to advisor mode so judges can try workflow S1 from any phone.
       if (config.demoMode && msg.digit === "*") {
         const call = await db.getCall(callId, true);

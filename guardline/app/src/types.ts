@@ -147,8 +147,10 @@ export interface CallRecord {
   lastAssistantSk?: string;
   /** turnId whose assistant reply has been fully persisted. */
   completedTurnId?: string;
-  /** Advisor mode: member confirmed their PIN this call. */
+  /** Advisor mode: member confirmed their PIN this call (checked by code, never by the model). */
   pinVerified?: boolean;
+  /** Advisor mode: the agent asked for the PIN, so the next 4-8 digit run is treated as an attempt. */
+  awaitingPin?: boolean;
   language?: string;
   finalized?: boolean;
   handoff?: Handoff;
@@ -181,4 +183,14 @@ export interface CallRef {
   mode: CallMode;
   organisation?: string;
   verification?: Pick<Verification, "status" | "orgName" | "method" | "simulated" | "detail" | "reference">;
+}
+
+/** member = advisor-mode PIN (voice), guardian = family PIN (SMS commands). */
+export type PinKind = "member" | "guardian";
+
+/** Wrong-PIN rate limiting, per family and PIN kind. */
+export interface PinGuardState {
+  fails: number;
+  windowStart: number;
+  lockedUntil?: number;
 }

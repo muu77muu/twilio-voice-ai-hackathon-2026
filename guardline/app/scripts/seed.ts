@@ -57,6 +57,8 @@ for (const [k, v] of Object.entries({ DASHBOARD_TOKEN: member.dashboardTokenHash
   if (!v) console.warn(`warning: ${k} not set, so that feature stays locked`);
 }
 if (process.env.GUARDIAN_PIN && !/^\d{6}$/.test(process.env.GUARDIAN_PIN)) console.warn("warning: GUARDIAN_PIN should be exactly 6 digits");
+// Spoken PINs are only recognised at 4-8 digits (so a phone number never counts as an attempt).
+if (process.env.MEMBER_PIN && !/^\d{4,8}$/.test(process.env.MEMBER_PIN.replace(/\D/g, ""))) console.warn("warning: MEMBER_PIN should be 4-8 digits");
 
 await db.putMember(member);
 console.log(

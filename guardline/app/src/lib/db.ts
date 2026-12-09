@@ -8,7 +8,7 @@ import {
   DeleteCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { config } from "./config.js";
-import type { CallRecord, CallRef, Contact, Member, Organisation, TranscriptEntry, Verification } from "../types.js";
+import type { CallRecord, CallRef, Contact, Member, Organisation, PinGuardState, PinKind, TranscriptEntry, Verification } from "../types.js";
 
 /**
  * Single-table design (keeps DynamoDB inside the always-free provisioned capacity).
@@ -28,6 +28,8 @@ import type { CallRecord, CallRef, Contact, Member, Organisation, TranscriptEntr
  *   ORGALIAS#<slug>         DIRECTORY                  { orgSlug }
  *   CASE#<orgSlug>#<ref>    REGISTRY                   { memberId, purpose }  (simulated org case-reference API)
  *   VERIFY#<id>             META                       { callId, memberId, verification }
+ *   MEMBER#<id>             PINGUARD#<kind>            PinGuardState  (wrong-PIN rate limiting)
+ *   CALL#<id>               DTMF#<ts>#<rand>           { digit }      (keypad PIN entry in progress; deleted on #)
  */
 
 const doc = DynamoDBDocumentClient.from(new DynamoDBClient({}), {
@@ -357,4 +359,56 @@ export async function putVerificationTask(v: Verification, callId: string, membe
 
 export async function getVerificationTask(id: string): Promise<{ callId: string; memberId: string; verification: Verification } | undefined> {
   return get(`VERIFY#${id}`, "META", true);
+}
+
+// ---------- PIN rate limiting ----------
+export async function getPinGuard(memberId: string, kind: PinKind): Promise<PinGuardState | undefined> {
+  return get<PinGuardState>(`MEMBER#${memberId}`, `PINGUARD#${kind}`, true);
+}
+
+export async function putPinGuard(memberId: string, kind: PinKind, state: PinGuardState): Promise<void> {
+  await doc.send(
+    new PutCommand({
+      TableName: T(),
+      Item: { pk: `MEMBER#${memberId}`, sk: `PINGUARD#${kind}`, ...state, expiresAt: Math.floor(Date.now() / 1000) + 2 * 86400 },
+    }),
+  );
+}
+
+// ---------- Keypad PIN entry ----------
+/**
+ * Each keypress is its own item: ConversationRelay DTMF messages arrive as concurrent Lambda
+ * invocations, so a read-modify-write buffer would lose digits. Short TTL; removed on submit.
+ */
+export async function putDtmfDigit(callId: string, digit: string): Promise<void> {
+  // An atomic counter fixes the order: keypresses can land in the same millisecond.
+  const res = await doc.send(
+    new UpdateCommand({
+      TableName: T(),
+      Key: { pk: `CALL#${callId}`, sk: "META" },
+      UpdateExpression: "ADD dtmfSeq :one",
+      ExpressionAttributeValues: { ":one": 1 },
+      ReturnValues: "UPDATED_NEW",
+    }),
+  );
+  const seq = Number(res.Attributes?.dtmfSeq ?? Date.now());
+  const sk = `DTMF#${String(seq).padStart(15, "0")}`;
+  await doc.send(
+    new PutCommand({ TableName: T(), Item: { pk: `CALL#${callId}`, sk, digit, expiresAt: Math.floor(Date.now() / 1000) + 600 } }),
+  );
+}
+
+/** Returns the digits typed so far (in order) and deletes them. */
+export async function takeDtmfDigits(callId: string): Promise<string> {
+  const res = await doc.send(
+    new QueryCommand({
+      TableName: T(),
+      KeyConditionExpression: "pk = :pk AND begins_with(sk, :sk)",
+      ExpressionAttributeValues: { ":pk": `CALL#${callId}`, ":sk": "DTMF#" },
+      ConsistentRead: true,
+    }),
+  );
+  const items = (res.Items ?? []) as { sk: string; digit: string }[];
+  await Promise.all(items.map((i) => doc.send(new DeleteCommand({ TableName: T(), Key: { pk: `CALL#${callId}`, sk: i.sk } }))));
+  return items.map((i) => i.digit).join("").slice(-12);
 }

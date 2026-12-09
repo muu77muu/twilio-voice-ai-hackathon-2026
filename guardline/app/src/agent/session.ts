@@ -6,7 +6,6 @@ import { config } from "../lib/config.js";
 import type { CallRecord, CallRef, Handoff, Member, Organisation, Outcome, TranscriptEntry, Verification } from "../types.js";
 import { SENSITIVE_CATEGORIES } from "../types.js";
 import { DECISION_LABEL, buildEvidence, canConnect, combineRisk, decisionState, impliedCategory } from "./risk.js";
-import { pinMatches } from "../lib/hash.js";
 import { officialLine, registryUsable } from "../lib/officialLine.js";
 import {
   advisorGreeting,
@@ -17,8 +16,9 @@ import {
   screeningSystemPrompt,
 } from "./prompts.js";
 import { SILENT_TOOLS, advisorTools, screeningTools } from "./tools.js";
+import { LOCK_ALERT, type PinResult, type PinStore, pinLocked, processSpokenPin } from "./pin.js";
 
-export interface SessionStore {
+export interface SessionStore extends PinStore {
   getCall(callId: string, consistent?: boolean): Promise<CallRecord | undefined>;
   updateCall(callId: string, patch: Partial<CallRecord>): Promise<void>;
   startTurn(callId: string, turnId: string): Promise<number>;
@@ -71,7 +71,17 @@ export async function runTurn(deps: SessionDeps, args: { callId: string; member:
   const { callId, member } = args;
   const turnId = randomUUID();
   const turn = await store.startTurn(callId, turnId);
-  await store.appendTranscript(callId, { role: "user", text: args.userText, ts: Date.now() });
+
+  // Advisor mode: a spoken PIN is checked here, by code, and redacted before the utterance is
+  // stored or sent to the model. Claude never sees the digits.
+  let userText = args.userText;
+  const before = await store.getCall(callId, true);
+  if (before?.mode === "advisor") {
+    const r = await processSpokenPin(store, member.memberId, userText, member.memberPinHash, !!before.awaitingPin);
+    userText = r.text;
+    if (r.attempt) await applyPinResult(deps, callId, member, r.attempt);
+  }
+  await store.appendTranscript(callId, { role: "user", text: userText, ts: Date.now() });
 
   let call = (await store.getCall(callId, true))!;
   const transcript = await store.getTranscript(callId);
@@ -406,11 +416,19 @@ async function executeTool(
     }
 
     case "get_recent_calls": {
-      if (!call.pinVerified && !pinMatches(str("pin"), member.memberPinHash)) {
-        return { isError: true, content: "PIN not recognised. Don't share call details. Offer to try once more, or suggest asking family.", patch: {} };
+      // The PIN is verified by code (keypad or redacted speech), never passed through the model.
+      if (!call.pinVerified) {
+        if (await pinLocked(deps.store, member.memberId, "member")) {
+          return { isError: true, content: "PIN entry is locked after too many wrong attempts. Don't share call details. Suggest they ask their family.", patch: {} };
+        }
+        return {
+          isError: true,
+          content: "PIN not confirmed yet. Ask them to type their PIN on the phone keypad and then press the hash key, or to say it. Never repeat the PIN back.",
+          patch: { awaitingPin: true },
+        };
       }
       const refs = await deps.store.listCallRefs(member.memberId, 6);
-      return { content: recentCallsForSpeech(refs.filter((r) => r.mode !== "advisor")), patch: { pinVerified: true } };
+      return { content: recentCallsForSpeech(refs.filter((r) => r.mode !== "advisor")), patch: {} };
     }
 
     default:
@@ -418,3 +436,18 @@ async function executeTool(
   }
 }
 
+
+/** Records a PIN attempt's outcome on the call and alerts the family when entry gets locked. */
+export async function applyPinResult(
+  deps: Pick<SessionDeps, "store" | "notifyGuardians">,
+  callId: string,
+  member: Member,
+  r: PinResult,
+): Promise<void> {
+  if (r.result === "ok") {
+    await deps.store.updateCall(callId, { pinVerified: true, awaitingPin: false });
+  } else if (r.result === "wrong" && r.justLocked) {
+    await deps.store.updateCall(callId, { awaitingPin: false });
+    await deps.notifyGuardians(member, LOCK_ALERT.member(member.firstName, config.appName)).catch(() => {});
+  }
+}

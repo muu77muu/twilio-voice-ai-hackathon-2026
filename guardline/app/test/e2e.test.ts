@@ -485,3 +485,31 @@ test("production: a placeholder official number never yields a fake 'denied' or 
     assert.ok(sms.some((s) => s.to === GUARDIAN && /Couldn't confirm/.test(s.body)));
     assert.equal(await db.getCommunityReports(from), 0);
   }));
+
+// ---------------- PIN handling ----------------
+test("keypad PIN: digits then # unlock call history; digits never reach the transcript", async () => {
+  relayOut.length = 0;
+  const res = await voice.handler(twilioPost("/twilio/voice", { CallSid: "CA_pin", From: MEMBER_CALLS_FROM, To: SHIELD }));
+  const callId = callIdOf(res.body);
+  await connectWs("conn_pin", callId, "CA_pin");
+  llmScript = [{ tools: [{ name: "get_recent_calls", input: {} }] }, { text: "Here are your recent calls." }];
+  for (const digit of ["2", "4", "6", "8", "#"]) await wsMessage.handler(wsEvent("conn_pin", { type: "dtmf", digit }));
+  const call = await db.getCall(callId);
+  assert.equal(call?.pinVerified, true);
+  const transcript = await db.getTranscript(callId);
+  assert.ok(transcript.some((t) => t.text.includes("[PIN entered on keypad: correct]")));
+  assert.ok(!transcript.some((t) => /2468/.test(t.text)));
+  assert.equal([...table.values()].filter((i) => String(i.sk).startsWith("DTMF#")).length, 0, "keypad buffer cleared");
+});
+
+test("SMS family PIN: repeated wrong PINs lock commands and alert the family", async () => {
+  sms.length = 0;
+  const G = "+6590000777";
+  await db.putMember({ ...baseMember, memberId: "lock-family", shieldNumber: "+15005550077", forwardedNumbers: [], callerIds: [], guardians: [{ name: "Ann", phone: G }] });
+  const send = (body: string) => smsIncoming.handler(twilioPost("/twilio/sms", { From: G, To: "+15005550077", Body: body }));
+  for (let i = 0; i < 4; i++) assert.match(String((await send("PAUSE 000000")).body), /isn&apos;t right/);
+  assert.match(String((await send("PAUSE 000000")).body), /locked for 1 hour/);
+  assert.match(String((await send(`PAUSE ${PIN}`)).body), /locked for 1 hour/, "even the right PIN is refused while locked");
+  assert.equal((await db.getMember("lock-family"))?.protectionEnabled, true);
+  assert.ok(sms.some((s) => s.to === G && /several wrong family PINs/.test(s.body)));
+});

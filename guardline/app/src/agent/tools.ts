@@ -112,12 +112,9 @@ export const notifyGuardians: Tool = {
 
 export const getRecentCalls: Tool = {
   name: "get_recent_calls",
-  description: "Get the most recent calls screened for the member. Requires the member's PIN (ask them to say it).",
-  input_schema: {
-    type: "object",
-    properties: { pin: { type: "string", description: "The PIN the member said, digits only" } },
-    required: ["pin"],
-  },
+  description:
+    "Get the most recent calls screened for the member. Only works once the system has confirmed their PIN (you'll see \"PIN confirmed\" in the call context). You never handle the PIN yourself.",
+  input_schema: { type: "object", properties: {} },
 };
 
 export function screeningTools(): Tool[] {

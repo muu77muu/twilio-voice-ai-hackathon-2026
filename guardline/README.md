@@ -17,8 +17,8 @@ Built for the **Twilio Voice AI Hackathon** (Track 1: Voice AI Agent) with **Twi
 | **Evidence, not fake precision** | Four decision states (verified · lower risk, unverified · uncertain · high risk) backed by a visible evidence list, never a "12% risk" number |
 | **Deterministic safety layer** | Rule engine (OTP / transfer / remote-access requests, impersonation, threats, secrecy, prompt injection) + sensitive-category policy that Claude can't override, even if it's talked into asking |
 | **Connects legit callers** | Bridges the call with a whisper: *"Guardline here. Connecting you with Ahmad from Kopi Express."* |
-| **Advisor mode** | The protected person can call in and ask "is this a scam?"; call history needs their PIN |
-| **Family in the loop** | Actionable texts only; `DETAILS`/`STATUS` read-only, `TRUST`/`BLOCK`/`PAUSE` need a 6-digit family PIN; per-family dashboard |
+| **Advisor mode** | The protected person can call in and ask "is this a scam?"; call history needs their PIN (keypad or spoken, checked by code, never seen by the model) |
+| **Family in the loop** | Actionable texts only; `DETAILS`/`STATUS` read-only, `TRUST`/`BLOCK`/`PAUSE` need a 6-digit family PIN; 5 wrong PINs in an hour lock entry for an hour and alert the family; per-family dashboard |
 | **Measured** | 40-scenario simulated-caller evaluation (legit, scam, ambiguous, adversarial) reporting interception, acceptance, policy bypasses and latency |
 
 Workflows: [`docs/workflows.md`](docs/workflows.md) · Architecture: [`docs/architecture.md`](docs/architecture.md) · Video script + judge guide: [`docs/demo-script.md`](docs/demo-script.md) · Requirements review: [`docs/review.md`](docs/review.md)
@@ -85,7 +85,7 @@ Create environment **`dev`** (and `prod` if you want) under *Settings → Enviro
 | Secret | `DASHBOARD_TOKEN` | this family's dashboard token, any long random string (`openssl rand -hex 16`); stored hashed |
 | Secret | `GUARDIAN_PHONES` | comma-separated E.164 numbers that get alerts |
 | Secret | `GUARDIAN_PIN` | 6-digit family PIN for `TRUST`/`BLOCK`/`REMOVE`/`PAUSE`/`RESUME` |
-| Secret | `MEMBER_PIN` | PIN the member says before advisor mode reads out call history |
+| Secret | `MEMBER_PIN` | 4–8 digit PIN the member types on the keypad (then `#`) or says before advisor mode reads out call history. Checked by code and redacted, so it never reaches Claude, the transcript or the dashboard |
 | Secret | `MEMBER_PHONE` | the member's **private** ring-through number (only Guardline dials it). Leave empty for the judge demo (with `DEMO_MODE=true`) so "connect" is simulated. With demo mode off and no number, callers can only leave a message |
 | Secret | `MEMBER_CALLER_IDS` | optional: numbers the member calls from (recognised for advisor mode), comma-separated |
 | Secret | `MEMBER_PUBLIC_NUMBERS` | optional: old public numbers that forward all calls to Guardline |

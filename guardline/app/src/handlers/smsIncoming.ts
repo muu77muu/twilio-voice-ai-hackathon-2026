@@ -6,7 +6,8 @@ import { isWithheld, maskPhone, normalizePhone } from "../lib/phone.js";
 import * as twiml from "../lib/twiml.js";
 import { HELP_TEXT, PRIVILEGED, parseCommand } from "../agent/commands.js";
 import { DECISION_LABEL } from "../agent/risk.js";
-import { pinMatches } from "../lib/hash.js";
+import { LOCK_ALERT, attemptPin, pinLocked } from "../agent/pin.js";
+import { notifyGuardians } from "../lib/notify.js";
 import type { CallRef, Member } from "../types.js";
 
 /** POST /twilio/sms — guardian / member SMS commands (workflow M3). */
@@ -32,8 +33,20 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
   if (PRIVILEGED.has(cmd.kind)) {
     if (!isGuardian) return reply("Only family guardians can change protection settings.");
     const pin = "pin" in cmd ? cmd.pin : undefined;
-    if (!pinMatches(pin, member.guardianPinHash)) {
+    const lockedMsg = "Too many wrong family PINs. Commands are locked for 1 hour. Your family has been told.";
+    if (!pin) {
+      // No PIN at all isn't counted as a guess, but a locked account says so.
+      if (await pinLocked(db, member.memberId, "guardian")) return reply(lockedMsg);
       return reply(`That needs your 6-digit family PIN at the end, e.g. "${cmd.kind.toUpperCase()} 123456".`);
+    }
+    const r = await attemptPin(db, member.memberId, "guardian", [pin], member.guardianPinHash);
+    if (r.result === "locked") return reply(lockedMsg);
+    if (r.result === "wrong") {
+      if (r.justLocked) {
+        await notifyGuardians(member, LOCK_ALERT.guardian(member.firstName, config.appName, maskPhone(from))).catch(() => {});
+        return reply(lockedMsg);
+      }
+      return reply("That family PIN isn't right. Please check it and try again.");
     }
   }
   const recent = await db.listCallRefs(member.memberId, 5);

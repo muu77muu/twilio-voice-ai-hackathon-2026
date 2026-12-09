@@ -1,4 +1,4 @@
-import type { CallRecord, CallRef, Member, Organisation, TranscriptEntry } from "../types.js";
+import type { CallRecord, CallRef, Member, Organisation, PinGuardState, TranscriptEntry } from "../types.js";
 import type { SessionStore } from "./session.js";
 
 /**
@@ -8,6 +8,7 @@ import type { SessionStore } from "./session.js";
 export interface MemoryStore extends SessionStore {
   call: CallRecord;
   transcript: TranscriptEntry[];
+  pinGuards: Map<string, PinGuardState>;
 }
 
 export function slug(name: string): string {
@@ -103,10 +104,19 @@ export function memoryStore(callOverrides: Partial<CallRecord> = {}, memberId = 
   const call = newCall({ memberId, ...callOverrides });
   const transcript: TranscriptEntry[] = [];
   const refs: CallRef[] = [];
+  const pinGuards = new Map<string, PinGuardState>();
   let n = 0;
   return {
     call,
     transcript,
+    pinGuards,
+    async getPinGuard(memberId, kind) {
+      const g = pinGuards.get(`${memberId}#${kind}`);
+      return g && { ...g };
+    },
+    async putPinGuard(memberId, kind, state) {
+      pinGuards.set(`${memberId}#${kind}`, { ...state });
+    },
     async getCall() {
       return structuredClone(call);
     },

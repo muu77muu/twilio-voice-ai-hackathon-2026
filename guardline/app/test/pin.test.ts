@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { PIN_MAX_FAILS, attemptPin, digitRuns, processSpokenPin } from "../src/agent/pin.js";
 import { runTurn } from "../src/agent/session.js";
 import { demoMember, memoryStore } from "../src/agent/memoryStore.js";
-import { sha256Hex } from "../src/lib/hash.js";
+import { hashPin } from "../src/lib/hash.js";
 import type { LlmClient, LlmRequest } from "../src/lib/llm.js";
 
-const HASH = sha256Hex("2468");
+const HASH = hashPin("2468");
 
 test("digitRuns reads written, spaced and spoken digits", () => {
   assert.deepEqual(digitRuns("my pin is 2468").map((r) => r.digits), ["2468"]);

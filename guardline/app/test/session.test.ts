@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildMessages, runTurn, type SessionDeps } from "../src/agent/session.js";
 import { demoMember, memoryStore, type MemoryStore } from "../src/agent/memoryStore.js";
-import { sha256Hex } from "../src/lib/hash.js";
+import { hashPin } from "../src/lib/hash.js";
 import type { LlmClient, LlmResult } from "../src/lib/llm.js";
 import type { OutboundMessage } from "../src/lib/relay.js";
 import { config } from "../src/lib/config.js";
@@ -11,7 +11,7 @@ import { config } from "../src/lib/config.js";
 // register), which only answer in demo mode. Production-mode behaviour is tested at the end.
 config.demoMode = true;
 
-const member = demoMember({ memberPinHash: sha256Hex("2468") });
+const member = demoMember({ memberPinHash: hashPin("2468") });
 
 /** Scripted fake LLM: each call returns the next scripted response. */
 function fakeLlm(script: { text?: string; tools?: { name: string; input: Record<string, unknown> }[] }[], opts: { delayMs?: number } = {}) {

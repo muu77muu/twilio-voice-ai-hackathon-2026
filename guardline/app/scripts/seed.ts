@@ -9,7 +9,7 @@
 import { readFileSync } from "node:fs";
 import * as db from "../src/lib/db.js";
 import { normalizePhone } from "../src/lib/phone.js";
-import { sha256Hex } from "../src/lib/hash.js";
+import { hashPin, sha256Hex } from "../src/lib/hash.js";
 import type { Member, Organisation } from "../src/types.js";
 
 interface SeedFile {
@@ -42,6 +42,11 @@ if (forwardedNumbers.includes(memberPhone) || memberPhone === shieldNumber) {
 
 const { guardianNames = [], ...rest } = seed.member;
 const hash = (v?: string) => (v ? sha256Hex(v) : undefined);
+// PINs are short, so they get salted scrypt; the dashboard token is long and random, so SHA-256 is enough.
+const pinHash = (v?: string) => {
+  const d = v?.replace(/\D/g, "");
+  return d ? hashPin(d) : undefined;
+};
 const member: Member = {
   ...rest,
   phone: memberPhone,
@@ -50,8 +55,8 @@ const member: Member = {
   forwardedNumbers,
   guardians: guardianPhones.map((phone, i) => ({ name: guardianNames[i] ?? `Guardian ${i + 1}`, phone })),
   dashboardTokenHash: hash(process.env.DASHBOARD_TOKEN),
-  guardianPinHash: hash(process.env.GUARDIAN_PIN?.replace(/\D/g, "")),
-  memberPinHash: hash(process.env.MEMBER_PIN?.replace(/\D/g, "")),
+  guardianPinHash: pinHash(process.env.GUARDIAN_PIN),
+  memberPinHash: pinHash(process.env.MEMBER_PIN),
 };
 for (const [k, v] of Object.entries({ DASHBOARD_TOKEN: member.dashboardTokenHash, GUARDIAN_PIN: member.guardianPinHash, MEMBER_PIN: member.memberPinHash })) {
   if (!v) console.warn(`warning: ${k} not set, so that feature stays locked`);

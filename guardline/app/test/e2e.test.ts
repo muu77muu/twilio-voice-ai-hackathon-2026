@@ -142,7 +142,7 @@ const smsIncoming = await import("../src/handlers/smsIncoming.js");
 const dashboard = await import("../src/handlers/dashboard.js");
 const verifyCall = await import("../src/handlers/verifyCall.js");
 const routing = await import("../src/lib/routing.js");
-const { sha256Hex } = await import("../src/lib/hash.js");
+const { hashPin, sha256Hex } = await import("../src/lib/hash.js");
 const PIN = "482193";
 
 // The session waits for the closing line to "play" before ending; skip that in tests.
@@ -186,8 +186,8 @@ const baseMember = {
   protectionEnabled: true,
   country: "65",
   dashboardTokenHash: sha256Hex("dash-token"),
-  guardianPinHash: sha256Hex(PIN),
-  memberPinHash: sha256Hex("2468"),
+  guardianPinHash: hashPin(PIN),
+  memberPinHash: hashPin("2468"),
 };
 
 before(async () => {

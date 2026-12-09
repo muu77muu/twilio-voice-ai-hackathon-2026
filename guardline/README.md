@@ -84,7 +84,7 @@ Create environment **`dev`** (and `prod` if you want) under *Settings → Enviro
 | Secret | `ANTHROPIC_API_KEY` | unless using Bedrock |
 | Secret | `DASHBOARD_TOKEN` | this family's dashboard token, any long random string (`openssl rand -hex 16`); stored hashed |
 | Secret | `GUARDIAN_PHONES` | comma-separated E.164 numbers that get alerts |
-| Secret | `GUARDIAN_PIN` | 6-digit family PIN for `TRUST`/`BLOCK`/`REMOVE`/`PAUSE`/`RESUME` |
+| Secret | `GUARDIAN_PIN` | 6-digit family PIN for `TRUST`/`BLOCK`/`REMOVE`/`PAUSE`/`RESUME`. Both PINs are stored as salted scrypt hashes; the seed stage (run on every deploy) rewrites any older SHA-256 hashes |
 | Secret | `MEMBER_PIN` | 4–8 digit PIN the member types on the keypad (then `#`) or says before advisor mode reads out call history. Checked by code and redacted, so it never reaches Claude, the transcript or the dashboard |
 | Secret | `MEMBER_PHONE` | the member's **private** ring-through number (only Guardline dials it). Leave empty for the judge demo (with `DEMO_MODE=true`) so "connect" is simulated. With demo mode off and no number, callers can only leave a message |
 | Secret | `MEMBER_CALLER_IDS` | optional: numbers the member calls from (recognised for advisor mode), comma-separated |

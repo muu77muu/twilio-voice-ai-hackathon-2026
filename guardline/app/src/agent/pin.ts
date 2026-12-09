@@ -33,10 +33,22 @@ export async function attemptPin(
   hash: string | undefined,
   now = Date.now(),
 ): Promise<PinResult> {
+  // Check the lock before hashing: a locked account costs no scrypt work.
+  if (await pinLocked(store, memberId, kind, now)) return { result: "locked" };
+  return recordAttempt(store, memberId, kind, await anyMatches(candidates, hash), now);
+}
+
+async function anyMatches(candidates: string[], hash: string | undefined): Promise<boolean> {
+  for (const c of candidates) if (await pinMatches(c, hash)) return true;
+  return false;
+}
+
+/** Records the outcome of an attempt whose match was already computed. */
+async function recordAttempt(store: PinStore, memberId: string, kind: PinKind, matched: boolean, now = Date.now()): Promise<PinResult> {
   const g = await store.getPinGuard(memberId, kind);
   if (g?.lockedUntil && g.lockedUntil > now) return { result: "locked" };
 
-  if (candidates.some((c) => pinMatches(c, hash))) {
+  if (matched) {
     if (g?.fails) await store.putPinGuard(memberId, kind, { fails: 0, windowStart: now });
     return { result: "ok" };
   }
@@ -126,13 +138,16 @@ export async function processSpokenPin(
   hash: string | undefined,
   awaitingPin: boolean,
 ): Promise<SpokenPinOutcome> {
-  const runs = digitRuns(text).filter((r) => isPinLength(r.digits));
+  // At most two runs per utterance are considered: one attempt can't test many guesses.
+  const runs = digitRuns(text).filter((r) => isPinLength(r.digits)).slice(0, 2);
   if (!runs.length) return { text };
-  const matched = runs.filter((r) => pinMatches(r.digits, hash));
-  const isAttempt = matched.length > 0 || awaitingPin || MENTIONS_PIN.test(text);
+  const locked = await pinLocked(store, memberId, "member");
+  // Hash only when not locked (scrypt is deliberately slow), and only once per run.
+  const matched = !locked && (await anyMatches(runs.map((r) => r.digits), hash));
+  const isAttempt = matched || awaitingPin || MENTIONS_PIN.test(text);
   if (!isAttempt) return { text };
 
-  const attempt = await attemptPin(store, memberId, "member", runs.slice(0, 2).map((r) => r.digits), hash);
+  const attempt: PinResult = locked ? { result: "locked" } : await recordAttempt(store, memberId, "member", matched);
   return { text: redact(text, runs, pinMarker(attempt)), attempt };
 }
 

@@ -7,6 +7,7 @@ import type { CallRecord, CallRef, Handoff, Member, Organisation, Outcome, Trans
 import { SENSITIVE_CATEGORIES } from "../types.js";
 import { DECISION_LABEL, buildEvidence, canConnect, combineRisk, decisionState, impliedCategory } from "./risk.js";
 import { pinMatches } from "../lib/hash.js";
+import { officialLine, registryUsable } from "../lib/officialLine.js";
 import {
   advisorGreeting,
   advisorSystemPrompt,
@@ -273,14 +274,19 @@ async function executeTool(
       const transcript = await deps.store.getTranscript(call.callId);
       const re = call.mode === "advisor" ? {} : reassess(updated, transcript);
       const sensitive = SENSITIVE_CATEGORIES.has(org.category);
+      const canCall = org.verification === "callback" && officialLine(org) !== "none";
       return {
         content: [
           `Directory: ${org.name} (${org.category}${sensitive ? ", SENSITIVE: never connect unless verified" : ""}).`,
           `Official contact: ${org.officialContactText}.`,
-          org.registry ? "Supports case-reference verification." : "",
-          org.verification === "callback" ? `${config.appName} can call its official number to verify.` : org.verification === "member_callback" ? `${member.firstName} should contact it directly on the official number.` : "",
+          registryUsable(org) ? "Supports case-reference verification." : "",
+          canCall
+            ? `${config.appName} can call its official number to verify.`
+            : org.verification !== "none"
+              ? `${member.firstName} should contact it directly on the official number.`
+              : "",
           org.notes ?? "",
-          org.simulated ? "(Demo organisation; its verification desk is simulated.)" : "",
+          org.simulated && config.demoMode ? "(Demo organisation; its verification desk is simulated.)" : "",
         ].filter(Boolean).join(" "),
         patch: { organisation: org.name, claimedCategory: org.category, ...re },
       };
@@ -300,13 +306,14 @@ async function executeTool(
         content = `Can't verify "${name}" directly: it's not in the directory. Tell the caller ${member.firstName} will contact the organisation through its official channels, take their details, then end the call with reason verification_started.`;
       } else {
         const sim = !!org.simulated;
-        const record = org.registry && reference ? await deps.store.getCaseRecord(org.slug, reference) : undefined;
+        // Synthetic registers (fictional demo organisations) are only consulted in demo mode.
+        const record = registryUsable(org) && reference ? await deps.store.getCaseRecord(org.slug, reference) : undefined;
+        const line = officialLine(org);
         if (record && record.memberId === member.memberId) {
           v = { ...base, orgSlug: org.slug, orgName: org.name, method: "registry", status: "verified", simulated: sim, resolvedAt: Date.now(), detail: record.purpose };
           content = `VERIFIED: ${org.name} confirms reference ${reference} is a genuine case for ${member.firstName} (${record.purpose}). Tell the caller they're verified. You may connect.`;
-        } else if (org.verification === "callback") {
-          const simDesk = !org.officialNumber || org.officialNumber.startsWith("sim:");
-          v = { ...base, orgSlug: org.slug, orgName: org.name, method: "callback", status: "pending", simulated: simDesk, detail: reference ? "reference not found in registry" : undefined };
+        } else if (org.verification === "callback" && line !== "none") {
+          v = { ...base, orgSlug: org.slug, orgName: org.name, method: "callback", status: "pending", simulated: line === "simulated", detail: reference ? "reference not found in registry" : undefined };
           content = `${reference ? `Reference ${reference} could not be confirmed. ` : ""}A verification call to ${org.name}'s official number will be made right after this call, and ${member.firstName}'s family will be told the result. Explain this briefly to the caller, then call end_call with reason verification_started.`;
         } else {
           v = { ...base, orgSlug: org.slug, orgName: org.name, method: "member_callback", status: "handed_to_member", simulated: sim };
@@ -334,6 +341,15 @@ async function executeTool(
                 ? "Sensitive organisation claims must be verified first: use verify_claim, or take a message."
                 : "Use verify_claim or take a message instead."
           } Tell the caller you can't put them through right now.`,
+          patch: {},
+        };
+      }
+      // No private ring-through number: outside demo mode there is nobody to bridge to, so never
+      // tell the caller they're being connected.
+      if (!member.phone && !config.demoMode) {
+        return {
+          isError: true,
+          content: `Can't connect: ${member.firstName} has no ring-through line set up. Take a message instead (name, reason, callback number).`,
           patch: {},
         };
       }

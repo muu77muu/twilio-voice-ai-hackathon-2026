@@ -3,6 +3,7 @@ import { config, getSecrets } from "./config.js";
 import { createOutboundCall } from "./twilio.js";
 import { notifyGuardians, smsTo } from "./notify.js";
 import { safeToDial } from "./routing.js";
+import { officialLine } from "./officialLine.js";
 import { toCallRef } from "./finalize.js";
 import { buildEvidence, decisionState } from "../agent/risk.js";
 import type { CallRecord, Member, Organisation, VerificationStatus } from "../types.js";
@@ -10,7 +11,8 @@ import type { CallRecord, Member, Organisation, VerificationStatus } from "../ty
 /**
  * After a screened call ends with a verification in progress, carry it out:
  *  - callback + real official number  -> Guardline phones the organisation (IVR: press 1/2/3)
- *  - callback + "sim:" number         -> simulated verification desk (demo), resolved from the case register
+ *  - callback + "sim:" number         -> DEMO_MODE: simulated desk resolved from the case register;
+ *                                        otherwise reported as unconfirmed (never a fake result)
  *  - member_callback                   -> the member and family get the OFFICIAL contact details
  */
 export async function startVerification(call: CallRecord, member: Member): Promise<void> {
@@ -28,8 +30,15 @@ export async function startVerification(call: CallRecord, member: Member): Promi
 
   await db.putVerificationTask(v, call.callId, member.memberId);
 
-  if (!org.officialNumber || org.officialNumber.startsWith("sim:")) {
-    // Demo: a simulated verification desk answers from the synthetic case register.
+  const line = officialLine(org);
+  if (line === "none") {
+    // Nothing callable (e.g. a placeholder number outside demo mode). Never invent a result:
+    // report it as unconfirmed and point the family to the official channel.
+    await resolveVerification(v.id, "unresolved", "No official number on file to call");
+    return;
+  }
+  if (line === "simulated") {
+    // DEMO_MODE only: a simulated verification desk answers from the synthetic case register.
     const record = v.reference ? await db.getCaseRecord(org.slug, v.reference) : undefined;
     const genuine = !!record && record.memberId === member.memberId;
     await resolveVerification(

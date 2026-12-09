@@ -429,3 +429,59 @@ test("per-family dashboard tokens: one family's link can't open another's calls"
   assert.equal((await dashboard.handler(dashEvent("member=demo-tan", "other-token"))).statusCode, 401);
   assert.equal((await dashboard.handler(dashEvent("member=other-family", "other-token"))).statusCode, 200);
 });
+
+// ---------------- Production mode (DEMO_MODE off) ----------------
+const { config } = await import("../src/lib/config.js");
+const { finalizeCall } = await import("../src/lib/finalize.js");
+
+async function inProductionMode(fn: () => Promise<void>) {
+  config.demoMode = false;
+  try {
+    await fn();
+  } finally {
+    config.demoMode = true;
+  }
+}
+
+test("production: connect without a ring-through number takes a message instead of faking a bridge", () =>
+  inProductionMode(async () => {
+    const res = await voice.handler(twilioPost("/twilio/voice", { CallSid: "CA_prod_conn", From: "+6562229999", To: SHIELD }));
+    const callId = callIdOf(res.body);
+    const handoff = JSON.stringify({ action: "connect", callId });
+    const act = await relayAction.handler(twilioPost("/twilio/relay-action", { CallSid: "CA_prod_conn", HandoffData: handoff }));
+    assert.doesNotMatch(String(act.body), /Demo mode/);
+    assert.match(String(act.body), /passed on your details/);
+    assert.equal((await db.getCall(callId))?.outcome, "message");
+  }));
+
+test("production: '*' does not switch a caller into advisor mode", () =>
+  inProductionMode(async () => {
+    const res = await voice.handler(twilioPost("/twilio/voice", { CallSid: "CA_prod_star", From: "+6563339999", To: SHIELD }));
+    const callId = callIdOf(res.body);
+    await connectWs("conn_prod_star", callId, "CA_prod_star");
+    await wsMessage.handler(wsEvent("conn_prod_star", { type: "dtmf", digit: "*" }));
+    assert.equal((await db.getCall(callId))?.mode, "screening");
+  }));
+
+test("production: a placeholder official number never yields a fake 'denied' or a community report", () =>
+  inProductionMode(async () => {
+    sms.length = 0;
+    outboundCalls.length = 0;
+    const from = "+6567770001";
+    const res = await voice.handler(twilioPost("/twilio/voice", { CallSid: "CA_prod_sim", From: from, To: SHIELD }));
+    const callId = callIdOf(res.body);
+    // A pending callback against a "sim:" organisation (e.g. data left over from a demo deploy).
+    await db.updateCall(callId, {
+      outcome: "verifying",
+      claimedCategory: "bank",
+      verification: { id: "v-prod-sim", orgSlug: "harbour-bank", orgName: "Harbour Bank", method: "callback", status: "pending", claim: "card issue", createdAt: Date.now() },
+    });
+    await finalizeCall(callId);
+    const call = await db.getCall(callId);
+    assert.equal(call?.verification?.status, "unresolved");
+    assert.notEqual(call?.decision, "high_risk");
+    assert.equal(outboundCalls.length, 0);
+    assert.ok(!sms.some((s) => /did NOT call/.test(s.body)), "no fabricated denial");
+    assert.ok(sms.some((s) => s.to === GUARDIAN && /Couldn't confirm/.test(s.body)));
+    assert.equal(await db.getCommunityReports(from), 0);
+  }));

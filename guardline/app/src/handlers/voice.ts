@@ -180,10 +180,10 @@ function relayTwiml(callId: string, member: Member, mode: CallMode): string {
 }
 
 async function directDial(member: Member): Promise<string> {
-  if (!member.phone) {
+  if (!member.phone && config.demoMode) {
     return twiml.response(twiml.say(`Screening is paused. Demo mode: this call would ring straight through to ${member.firstName}.`) + twiml.hangup());
   }
-  if (!(await safeToDial(member, member.phone))) {
+  if (!member.phone || !(await safeToDial(member, member.phone))) {
     return twiml.response(twiml.say(`Sorry, ${member.firstName} can't be reached right now. Goodbye.`) + twiml.hangup());
   }
   return twiml.response(twiml.dial({ number: member.phone, callerId: member.shieldNumber, timeout: 25 }));

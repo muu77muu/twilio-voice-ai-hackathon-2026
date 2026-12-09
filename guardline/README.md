@@ -86,12 +86,14 @@ Create environment **`dev`** (and `prod` if you want) under *Settings → Enviro
 | Secret | `GUARDIAN_PHONES` | comma-separated E.164 numbers that get alerts |
 | Secret | `GUARDIAN_PIN` | 6-digit family PIN for `TRUST`/`BLOCK`/`REMOVE`/`PAUSE`/`RESUME` |
 | Secret | `MEMBER_PIN` | PIN the member says before advisor mode reads out call history |
-| Secret | `MEMBER_PHONE` | the member's **private** ring-through number (only Guardline dials it). **Leave empty for the judge demo** so "connect" is simulated |
+| Secret | `MEMBER_PHONE` | the member's **private** ring-through number (only Guardline dials it). Leave empty for the judge demo (with `DEMO_MODE=true`) so "connect" is simulated. With demo mode off and no number, callers can only leave a message |
 | Secret | `MEMBER_CALLER_IDS` | optional: numbers the member calls from (recognised for advisor mode), comma-separated |
 | Secret | `MEMBER_PUBLIC_NUMBERS` | optional: old public numbers that forward all calls to Guardline |
-| Secret | `HARBOUR_BANK_VERIFY_PHONE` | optional: a teammate's phone acting as the fictional bank's official line, so the verification callback really rings. Empty = simulated desk |
+| Secret | `HARBOUR_BANK_VERIFY_PHONE` | optional: a teammate's phone acting as the fictional bank's official line, so the verification callback really rings. Empty = simulated desk in demo mode; otherwise the claim is reported as unconfirmed |
 
-Optional variables: `LLM_PROVIDER`, `LLM_MODEL` (default `claude-haiku-5-5`), `DEMO_MODE`, `ALERT_LEVEL`, `SUPPORTED_LANGUAGES` (e.g. `en-US,zh-CN`), `TTS_PROVIDER`, `TTS_VOICE`, `TURN_DETECTION`, `ENABLE_LOOKUP`, `DYNAMODB_BILLING_MODE`, `TF_VERSION`, `PROJECT`.
+Optional variables: `LLM_PROVIDER`, `LLM_MODEL` (default `claude-haiku-5-5`; on Bedrock use a Bedrock model / inference-profile ID), `DEMO_MODE`, `DEFAULT_MEMBER_ID`, `ALERT_LEVEL`, `SUPPORTED_LANGUAGES` (e.g. `en-US,zh-CN`), `TTS_PROVIDER`, `TTS_VOICE`, `TURN_DETECTION`, `ENABLE_LOOKUP`, `DYNAMODB_BILLING_MODE`, `TF_VERSION`, `PROJECT`.
+
+**`DEMO_MODE` is off by default.** Set the variable `DEMO_MODE=true` **only for the judge demo**. It turns on three things: pressing `*` switches any caller into advisor mode; "connect" is simulated when `MEMBER_PHONE` is empty; and the fictional organisations (`sim:` numbers, synthetic case references such as `HB-4471`) are answered by a simulated desk. With it off, nothing is simulated: Guardline never claims a connection or a verification result that didn't really happen. It takes a message, or gives the member the organisation's official contact details.
 
 ### 4. Deploy
 Push to `main`, or run **Actions → deploy**:

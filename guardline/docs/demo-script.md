@@ -2,6 +2,8 @@
 
 Hackathon rules: a live call in the first 10–15 s, under 3 minutes, no dead air.
 
+**Before recording / judging:** set the GitHub variable `DEMO_MODE=true` and redeploy (it is off by default). Without it the `*` shortcut, the simulated connect and the fictional bank's simulated desk and case references are disabled.
+
 **Recording setup**, split screen: (1) the call audio, (2) the dashboard (`/dashboard#token=…`), (3) a guardian's phone showing SMS. For scene 3, set `HARBOUR_BANK_VERIFY_PHONE` to a teammate's phone so the verification call really rings "the bank".
 
 | Time | Scene | What we see / hear |

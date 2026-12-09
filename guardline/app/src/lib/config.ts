@@ -14,7 +14,12 @@ export const config = {
   llmProvider: env("LLM_PROVIDER", "anthropic") as "anthropic" | "bedrock",
   llmModel: env("LLM_MODEL", "claude-haiku-5-5"),
   awsRegion: env("AWS_REGION", "us-east-1"),
-  demoMode: env("DEMO_MODE", "true") === "true",
+  /**
+   * Off by default. When on: '*' switches any caller to advisor mode, "connect" is simulated if no
+   * ring-through number is set, and "sim:" organisations are answered by a simulated desk.
+   * When off, nothing is ever simulated.
+   */
+  demoMode: env("DEMO_MODE", "false") === "true",
   defaultMemberId: env("DEFAULT_MEMBER_ID", ""),
   officialHotline: env("OFFICIAL_HOTLINE", "the 1799 ScamShield helpline"),
   thresholdConnect: num("THRESHOLD_CONNECT", 35),

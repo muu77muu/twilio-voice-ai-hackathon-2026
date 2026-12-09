@@ -46,9 +46,9 @@ variable "llm_model" {
 }
 
 variable "demo_mode" {
-  description = "Enables the '*' advisor shortcut and simulated connect when no member phone is configured."
+  description = "Judge demo only: enables the '*' advisor shortcut, simulated connect when no member phone is configured, and the simulated verification desk for sim: organisations. Never enable for real families."
   type        = bool
-  default     = true
+  default     = false
 }
 
 variable "default_member_id" {

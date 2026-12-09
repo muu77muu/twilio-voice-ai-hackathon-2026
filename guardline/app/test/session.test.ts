@@ -5,6 +5,11 @@ import { demoMember, memoryStore, type MemoryStore } from "../src/agent/memorySt
 import { sha256Hex } from "../src/lib/hash.js";
 import type { LlmClient, LlmResult } from "../src/lib/llm.js";
 import type { OutboundMessage } from "../src/lib/relay.js";
+import { config } from "../src/lib/config.js";
+
+// Most scenarios below use the fictional demo organisations (simulated desk + synthetic case
+// register), which only answer in demo mode. Production-mode behaviour is tested at the end.
+config.demoMode = true;
 
 const member = demoMember({ memberPinHash: sha256Hex("2468") });
 
@@ -275,3 +280,46 @@ test("buildMessages merges same-role turns and starts with user", () => {
   assert.match(String(msgs[0]!.content), /already greeted/);
   assert.match(String(msgs[1]!.content), /interrupted/);
 });
+
+// ---------------- Production mode (DEMO_MODE off): nothing is simulated ----------------
+async function inProductionMode(fn: () => Promise<void>) {
+  config.demoMode = false;
+  try {
+    await fn();
+  } finally {
+    config.demoMode = true;
+  }
+}
+
+test("production: fictional org's synthetic case register and simulated desk are never used", () =>
+  inProductionMode(async () => {
+    const store = memoryStore();
+    const sent: OutboundMessage[] = [];
+    await runTurn(
+      deps(store, fakeLlm([
+        { tools: [{ name: "verify_claim", input: { organisation: "Harbour Bank", reference: "HB 4471", caller_name: "Ms Ng", claim: "replacement card" } }] },
+        { text: "Please contact her through official channels. Goodbye.", tools: [{ name: "end_call", input: { reason: "verification_started" } }] },
+      ]), sent),
+      { callId: "c1", member, userText: "Hi, Ms Ng from Harbour Bank, her replacement card is ready, reference HB 4471." },
+    );
+    assert.notEqual(store.call.verification?.status, "verified", "synthetic register must not verify outside demo mode");
+    assert.equal(store.call.verification?.method, "member_callback");
+    assert.equal(store.call.verification?.status, "handed_to_member");
+    assert.notEqual(store.call.decision, "verified");
+    assert.equal(store.call.outcome, "verifying");
+  }));
+
+test("production: no ring-through number means connect is refused and a message is taken", () =>
+  inProductionMode(async () => {
+    const store = memoryStore();
+    const sent: OutboundMessage[] = [];
+    await runTurn(
+      deps(store, fakeLlm([
+        { text: "Thanks Ahmad.", tools: [{ name: "connect_to_member", input: { reason: "Ahmad from Kopi Express" } }] },
+        { text: "I'll pass that on. Goodbye.", tools: [{ name: "take_message", input: { caller_name: "Ahmad", message: "Parcel downstairs" } }] },
+      ]), sent),
+      { callId: "c1", member: demoMember({ phone: "" }), userText: "Hi, Ahmad from Kopi Express, I'm downstairs with her parcel." },
+    );
+    assert.equal(store.call.outcome, "message");
+    assert.equal(endOf(sent)?.action, "message");
+  }));

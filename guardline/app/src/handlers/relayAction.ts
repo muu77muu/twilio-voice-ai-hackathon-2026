@@ -47,7 +47,15 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
     const call = await db.getCall(handoff.callId, true);
     const member = call && (await db.getMember(call.memberId));
     if (!call || !member) return xml(twiml.response(twiml.hangup()));
+    if (!member.phone && !config.demoMode) {
+      // No ring-through line and not a demo: never pretend to connect. Pass the details on instead.
+      console.error("Connect requested but member has no ring-through number", call.memberId);
+      await db.updateCall(call.callId, { message: `Wanted to reach you: ${call.summary || call.claimedIdentity || "caller"}` });
+      await finalizeCall(call.callId, "message");
+      return xml(twiml.response(twiml.say("Sorry, they can't take your call right now. I've passed on your details. Goodbye.") + twiml.hangup()));
+    }
     if (!member.phone) {
+      // DEMO_MODE: simulate the bridge so judges can hear the full flow without a real handset.
       await finalizeCall(call.callId, "connected");
       return xml(
         twiml.response(

@@ -16,8 +16,20 @@ check "dashboard data rejects bad token" 401 "$code"
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "${VOICE_URL%/voice}/verify?step=start&id=x")
 check "verify webhook rejects unsigned request" 403 "$code"
 
+code=$(curl -s -o /dev/null -w '%{http_code}' "$DASHBOARD_URL/data?token=x")
+check "dashboard data refuses a token in the query string" 400 "$code"
+
+code=$(curl -s -o /dev/null -w '%{http_code}' "$DASHBOARD_URL?token=x")
+check "dashboard page refuses a token in the query string" 400 "$code"
+
 code=$(curl -s -o /dev/null -w '%{http_code}' "$DASHBOARD_URL")
 check "dashboard serves page" 200 "$code"
+
+if curl -s -D - -o /dev/null "$DASHBOARD_URL" | grep -qi "^content-security-policy:.*frame-ancestors 'none'"; then
+  echo "ok   dashboard sends a strict Content-Security-Policy"
+else
+  echo "FAIL dashboard is missing its Content-Security-Policy"; exit 1
+fi
 
 if [ -n "${DASHBOARD_TOKEN:-}" ]; then
   body=$(curl -s -H "Authorization: Bearer $DASHBOARD_TOKEN" "$DASHBOARD_URL/data")

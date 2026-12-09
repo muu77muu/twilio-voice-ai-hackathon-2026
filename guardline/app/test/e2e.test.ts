@@ -513,3 +513,49 @@ test("SMS family PIN: repeated wrong PINs lock commands and alert the family", a
   assert.equal((await db.getMember("lock-family"))?.protectionEnabled, true);
   assert.ok(sms.some((s) => s.to === G && /several wrong family PINs/.test(s.body)));
 });
+
+// ---------------- Dashboard token handling ----------------
+test("dashboard: token only via Authorization header, never the query string", async () => {
+  const viaQuery = await dashboard.handler(dashEvent("member=demo-tan&token=dash-token"));
+  assert.equal(viaQuery.statusCode, 400);
+  assert.doesNotMatch(String(viaQuery.body), /dash-token/, "token is never echoed back");
+
+  const noAuth = await dashboard.handler(dashEvent("member=demo-tan"));
+  assert.equal(noAuth.statusCode, 401);
+  assert.equal((noAuth.headers as Record<string, string>)["WWW-Authenticate"], "Bearer");
+
+  const ok = await dashboard.handler(dashEvent("member=demo-tan", "dash-token"));
+  assert.equal(ok.statusCode, 200);
+  assert.equal((ok.headers as Record<string, string>)["X-Content-Type-Options"], "nosniff");
+});
+
+test("dashboard page: query-string token links are refused; fragment token is moved out of the URL", async () => {
+  const page = (q: string) =>
+    dashboard.handler({ rawPath: "/dashboard", queryStringParameters: q ? Object.fromEntries(new URLSearchParams(q)) : undefined, headers: {} } as any);
+  const bad = await page("token=dash-token");
+  assert.equal(bad.statusCode, 400);
+  assert.doesNotMatch(String(bad.body), /dash-token/);
+  assert.match(String(bad.body), /#token=/);
+
+  const good = await page("");
+  assert.equal(good.statusCode, 200);
+  const body = String(good.body);
+  assert.match(body, /sessionStorage\.setItem/);
+  assert.match(body, /history\.replaceState\(null,'',location\.pathname\)/);
+  assert.doesNotMatch(body, /location\.search/, "the page never reads a token from the query string");
+});
+
+test("dashboard page: CSP pins the exact inline script and style, and forbids framing", async () => {
+  const { createHash } = await import("node:crypto");
+  const res = await dashboard.handler({ rawPath: "/dashboard", headers: {} } as any);
+  const csp = (res.headers as Record<string, string>)["Content-Security-Policy"]!;
+  const body = String(res.body);
+  const script = /<script>([\s\S]*)<\/script>/.exec(body)![1]!;
+  const style = /<style>([\s\S]*)<\/style>/.exec(body)![1]!;
+  const h = (s: string) => createHash("sha256").update(s, "utf8").digest("base64");
+  assert.ok(csp.includes(`script-src 'sha256-${h(script)}'`), "script hash matches the served script");
+  assert.ok(csp.includes(`style-src 'sha256-${h(style)}'`), "style hash matches the served style");
+  assert.match(csp, /default-src 'none'/);
+  assert.match(csp, /frame-ancestors 'none'/);
+  assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval/);
+});

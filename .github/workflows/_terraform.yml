@@ -44,7 +44,7 @@ jobs:
       TF_VAR_region: ${{ vars.AWS_REGION }}
       TF_VAR_project: ${{ vars.PROJECT || 'guardline' }}
       TF_VAR_state_bucket: ${{ vars.TF_STATE_BUCKET }}
-      DIR: infra/${{ inputs.stage }}
+      DIR: guardline/infra/${{ inputs.stage }}
     outputs:
       voice_webhook_url: ${{ steps.out.outputs.voice_webhook_url }}
       sms_webhook_url: ${{ steps.out.outputs.sms_webhook_url }}
@@ -57,13 +57,13 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: app-dist
-          path: app/dist
+          path: guardline/app/dist
 
       - name: Stub bundles for destroy (archive_file needs the folders to exist)
         if: inputs.stage == 'app' && !inputs.with_dist
         run: |
           for f in voice relayAction smsIncoming dashboard wsConnect wsDisconnect wsMessage verifyCall; do
-            mkdir -p app/dist/$f && [ -f app/dist/$f/index.mjs ] || echo 'export const handler=async()=>({statusCode:410});' > app/dist/$f/index.mjs
+            mkdir -p guardline/app/dist/$f && [ -f guardline/app/dist/$f/index.mjs ] || echo 'export const handler=async()=>({statusCode:410});' > guardline/app/dist/$f/index.mjs
           done
 
       - name: Optional app settings from GitHub variables

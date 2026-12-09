@@ -14,14 +14,14 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: app
+        working-directory: guardline/app
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: app/package-lock.json
+          cache-dependency-path: guardline/app/package-lock.json
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
@@ -37,8 +37,8 @@ jobs:
       - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: ${{ vars.TF_VERSION || '1.10.5' }}
-      - run: terraform fmt -check -recursive infra
+      - run: terraform fmt -check -recursive guardline/infra
       - name: Stub bundles
-        run: for f in voice relayAction smsIncoming dashboard wsConnect wsDisconnect wsMessage verifyCall; do mkdir -p app/dist/$f && echo 'export const handler=()=>{}' > app/dist/$f/index.mjs; done
-      - run: terraform -chdir=infra/${{ matrix.stage }} init -backend=false
-      - run: terraform -chdir=infra/${{ matrix.stage }} validate
+        run: for f in voice relayAction smsIncoming dashboard wsConnect wsDisconnect wsMessage verifyCall; do mkdir -p guardline/app/dist/$f && echo 'export const handler=()=>{}' > guardline/app/dist/$f/index.mjs; done
+      - run: terraform -chdir=guardline/infra/${{ matrix.stage }} init -backend=false
+      - run: terraform -chdir=guardline/infra/${{ matrix.stage }} validate

@@ -23,14 +23,14 @@ jobs:
     environment: dev
     defaults:
       run:
-        working-directory: app
+        working-directory: guardline/app
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: app/package-lock.json
+          cache-dependency-path: guardline/app/package-lock.json
       - run: npm ci
       - name: Run evaluation
         env:
@@ -50,5 +50,5 @@ jobs:
         with:
           name: eval-report
           path: |
-            app/eval/report.md
-            app/eval/results.json
+            guardline/app/eval/report.md
+            guardline/app/eval/results.json

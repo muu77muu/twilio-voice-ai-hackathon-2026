@@ -50,9 +50,10 @@ infra/
   app/               stage 2: IAM, Lambdas, API Gateway WebSocket + HTTP APIs
   modules/lambda/
 scripts/             twilio-wire.sh (stage 3), smoke.sh
-.github/workflows/   ci, deploy (multi-stage), destroy (reverse multi-stage), eval, _terraform (reusable)
 config/              seed.example.json (copy to seed.json to customise; phone numbers come from secrets)
 ```
+
+GitHub Actions workflows live at the **repository root** in `.github/workflows/` (ci, deploy (multi-stage), destroy (reverse multi-stage), eval, _terraform (reusable)), because GitHub only reads workflows from there. Their paths point into `guardline/`.
 
 ## Setup
 

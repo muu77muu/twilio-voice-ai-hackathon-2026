@@ -7,10 +7,10 @@ on:
   push:
     branches: [main]
     paths:
-      - "app/**"
-      - "infra/**"
-      - "config/**"
-      - "scripts/**"
+      - "guardline/app/**"
+      - "guardline/infra/**"
+      - "guardline/config/**"
+      - "guardline/scripts/**"
       - ".github/workflows/deploy.yml"
       - ".github/workflows/_terraform.yml"
   workflow_dispatch:
@@ -43,14 +43,14 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: app
+        working-directory: guardline/app
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: app/package-lock.json
+          cache-dependency-path: guardline/app/package-lock.json
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
@@ -58,7 +58,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: app-dist
-          path: app/dist
+          path: guardline/app/dist
           retention-days: 7
 
   foundation:
@@ -143,7 +143,7 @@ jobs:
           TWILIO_PHONE_NUMBER: ${{ vars.TWILIO_PHONE_NUMBER }}
           VOICE_URL: ${{ steps.urls.outputs.voice }}
           SMS_URL: ${{ steps.urls.outputs.sms }}
-        run: bash scripts/twilio-wire.sh wire
+        run: bash guardline/scripts/twilio-wire.sh wire
 
   seed:
     needs: app
@@ -152,14 +152,14 @@ jobs:
     environment: ${{ inputs.environment || 'dev' }}
     defaults:
       run:
-        working-directory: app
+        working-directory: guardline/app
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: app/package-lock.json
+          cache-dependency-path: guardline/app/package-lock.json
       - run: npm ci
       - uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -194,7 +194,7 @@ jobs:
           VOICE_URL: ${{ needs.app.outputs.voice_webhook_url }}
           DASHBOARD_URL: ${{ needs.app.outputs.dashboard_url }}
           DASHBOARD_TOKEN: ${{ secrets.DASHBOARD_TOKEN }}
-        run: bash scripts/smoke.sh
+        run: bash guardline/scripts/smoke.sh
       - name: Summary
         env:
           NUMBER: ${{ vars.TWILIO_PHONE_NUMBER }}

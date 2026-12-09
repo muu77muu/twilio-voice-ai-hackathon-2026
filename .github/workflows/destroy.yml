@@ -53,7 +53,7 @@ jobs:
           TWILIO_ACCOUNT_SID: ${{ secrets.TWILIO_ACCOUNT_SID }}
           TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
           TWILIO_PHONE_NUMBER: ${{ vars.TWILIO_PHONE_NUMBER }}
-        run: bash scripts/twilio-wire.sh unwire
+        run: bash guardline/scripts/twilio-wire.sh unwire
 
   app:
     needs: twilio

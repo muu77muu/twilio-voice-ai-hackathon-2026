@@ -1,0 +1,201 @@
+# Multi-stage deploy:
+#   build -> foundation -> secrets -> app -> twilio -> seed -> smoke
+# Push to main deploys everything to "dev". Manual runs can target one stage or plan only.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "infra/**"
+      - "config/**"
+      - "scripts/**"
+      - ".github/workflows/deploy.yml"
+      - ".github/workflows/_terraform.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        type: choice
+        options: [dev, prod]
+        default: dev
+      stages:
+        description: Which stage(s) to run
+        type: choice
+        options: [all, foundation, secrets, app, twilio, seed]
+        default: all
+      plan_only:
+        description: Terraform plan without applying (foundation/app)
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-${{ inputs.environment || 'dev' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-dist
+          path: app/dist
+          retention-days: 7
+
+  foundation:
+    needs: build
+    if: ${{ contains(fromJSON('["all","foundation"]'), inputs.stages || 'all') }}
+    uses: ./.github/workflows/_terraform.yml
+    with:
+      stage: foundation
+      command: ${{ inputs.plan_only && 'plan' || 'apply' }}
+      environment: ${{ inputs.environment || 'dev' }}
+    secrets: inherit
+
+  secrets:
+    needs: foundation
+    if: ${{ !cancelled() && !failure() && !inputs.plan_only && contains(fromJSON('["all","secrets"]'), inputs.stages || 'all') }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Push secrets to SSM Parameter Store (SecureString)
+        env:
+          PREFIX: /${{ vars.PROJECT || 'guardline' }}/${{ inputs.environment || 'dev' }}
+          TWILIO_ACCOUNT_SID: ${{ secrets.TWILIO_ACCOUNT_SID }}
+          TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          DASHBOARD_TOKEN: ${{ secrets.DASHBOARD_TOKEN }}
+        run: |
+          put() {
+            if [ -z "$2" ]; then echo "::warning::secret for $1 is empty, skipping"; return; fi
+            aws ssm put-parameter --name "$PREFIX/$1" --type SecureString --value "$2" --overwrite >/dev/null
+            echo "set $PREFIX/$1"
+          }
+          put twilio_account_sid "$TWILIO_ACCOUNT_SID"
+          put twilio_auth_token "$TWILIO_AUTH_TOKEN"
+          put anthropic_api_key "$ANTHROPIC_API_KEY"
+          put dashboard_token "$DASHBOARD_TOKEN"
+
+  app:
+    needs: [build, foundation, secrets]
+    if: ${{ !cancelled() && !failure() && contains(fromJSON('["all","app"]'), inputs.stages || 'all') }}
+    uses: ./.github/workflows/_terraform.yml
+    with:
+      stage: app
+      command: ${{ inputs.plan_only && 'plan' || 'apply' }}
+      environment: ${{ inputs.environment || 'dev' }}
+      with_dist: true
+    secrets: inherit
+
+  twilio:
+    needs: app
+    if: ${{ !cancelled() && !failure() && !inputs.plan_only && contains(fromJSON('["all","twilio"]'), inputs.stages || 'all') }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Resolve webhook URLs
+        id: urls
+        env:
+          VOICE: ${{ needs.app.outputs.voice_webhook_url }}
+          SMS: ${{ needs.app.outputs.sms_webhook_url }}
+          API_NAME: ${{ vars.PROJECT || 'guardline' }}-${{ inputs.environment || 'dev' }}-http
+        run: |
+          if [ -z "$VOICE" ]; then
+            # App stage didn't run in this workflow: look up the deployed HTTP API.
+            BASE=$(aws apigatewayv2 get-apis --query "Items[?Name=='$API_NAME'].ApiEndpoint | [0]" --output text)
+            if [ -z "$BASE" ] || [ "$BASE" = "None" ]; then echo "::error::HTTP API $API_NAME not found. Deploy the app stage first."; exit 1; fi
+            VOICE="$BASE/twilio/voice"; SMS="$BASE/twilio/sms"
+          fi
+          echo "voice=$VOICE" >> "$GITHUB_OUTPUT"
+          echo "sms=$SMS" >> "$GITHUB_OUTPUT"
+      - name: Point the Twilio number at the new webhooks
+        env:
+          TWILIO_ACCOUNT_SID: ${{ secrets.TWILIO_ACCOUNT_SID }}
+          TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
+          TWILIO_PHONE_NUMBER: ${{ vars.TWILIO_PHONE_NUMBER }}
+          VOICE_URL: ${{ steps.urls.outputs.voice }}
+          SMS_URL: ${{ steps.urls.outputs.sms }}
+        run: bash scripts/twilio-wire.sh wire
+
+  seed:
+    needs: app
+    if: ${{ !cancelled() && !failure() && !inputs.plan_only && contains(fromJSON('["all","seed"]'), inputs.stages || 'all') }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Seed demo family + verified agent registry
+        env:
+          TABLE_NAME: ${{ vars.PROJECT || 'guardline' }}-${{ inputs.environment || 'dev' }}
+          SHIELD_NUMBER: ${{ vars.TWILIO_PHONE_NUMBER }}
+          MEMBER_PHONE: ${{ secrets.MEMBER_PHONE }}
+          GUARDIAN_PHONES: ${{ secrets.GUARDIAN_PHONES }}
+        run: |
+          FILE=../config/seed.json
+          [ -f "$FILE" ] || FILE=../config/seed.example.json
+          npm run seed -- "$FILE"
+
+  smoke:
+    needs: [app, twilio, seed]
+    if: ${{ !cancelled() && !failure() && !inputs.plan_only && (inputs.stages || 'all') == 'all' }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Smoke test
+        env:
+          VOICE_URL: ${{ needs.app.outputs.voice_webhook_url }}
+          DASHBOARD_URL: ${{ needs.app.outputs.dashboard_url }}
+          DASHBOARD_TOKEN: ${{ secrets.DASHBOARD_TOKEN }}
+        run: bash scripts/smoke.sh
+      - name: Summary
+        env:
+          NUMBER: ${{ vars.TWILIO_PHONE_NUMBER }}
+          DASHBOARD_URL: ${{ needs.app.outputs.dashboard_url }}
+        run: |
+          {
+            echo "### Guardline deployed"
+            echo "- Call: \`$NUMBER\`"
+            echo "- Dashboard: \`$DASHBOARD_URL?token=<DASHBOARD_TOKEN>\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,140 @@
+# Reusable: runs one Terraform stage (foundation | app) with plan / apply / destroy.
+# Called by deploy.yml and destroy.yml so every stage runs the same way.
+name: _terraform-stage
+
+on:
+  workflow_call:
+    inputs:
+      stage:
+        description: foundation | app
+        type: string
+        required: true
+      command:
+        description: plan | apply | destroy
+        type: string
+        required: true
+      environment:
+        type: string
+        required: true
+      with_dist:
+        description: Download the app-dist artifact (needed for app plan/apply)
+        type: boolean
+        default: false
+    outputs:
+      voice_webhook_url:
+        value: ${{ jobs.terraform.outputs.voice_webhook_url }}
+      sms_webhook_url:
+        value: ${{ jobs.terraform.outputs.sms_webhook_url }}
+      dashboard_url:
+        value: ${{ jobs.terraform.outputs.dashboard_url }}
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  terraform:
+    name: ${{ inputs.command }} ${{ inputs.stage }} (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      TF_VAR_env: ${{ inputs.environment }}
+      TF_VAR_region: ${{ vars.AWS_REGION }}
+      TF_VAR_project: ${{ vars.PROJECT || 'guardline' }}
+      TF_VAR_state_bucket: ${{ vars.TF_STATE_BUCKET }}
+      DIR: infra/${{ inputs.stage }}
+    outputs:
+      voice_webhook_url: ${{ steps.out.outputs.voice_webhook_url }}
+      sms_webhook_url: ${{ steps.out.outputs.sms_webhook_url }}
+      dashboard_url: ${{ steps.out.outputs.dashboard_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Lambda bundles
+        if: inputs.with_dist
+        uses: actions/download-artifact@v4
+        with:
+          name: app-dist
+          path: app/dist
+
+      - name: Stub bundles for destroy (archive_file needs the folders to exist)
+        if: inputs.stage == 'app' && !inputs.with_dist
+        run: |
+          for f in voice relayAction smsIncoming dashboard wsConnect wsDisconnect wsMessage; do
+            mkdir -p app/dist/$f && [ -f app/dist/$f/index.mjs ] || echo 'export const handler=async()=>({statusCode:410});' > app/dist/$f/index.mjs
+          done
+
+      - name: Optional app settings from GitHub variables
+        # Only exported when set, so Terraform defaults apply otherwise.
+        env:
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          DEMO_MODE: ${{ vars.DEMO_MODE }}
+          ALERT_LEVEL: ${{ vars.ALERT_LEVEL }}
+          DEFAULT_MEMBER_ID: ${{ vars.DEFAULT_MEMBER_ID }}
+          SUPPORTED_LANGUAGES: ${{ vars.SUPPORTED_LANGUAGES }}
+          TTS_PROVIDER: ${{ vars.TTS_PROVIDER }}
+          TTS_VOICE: ${{ vars.TTS_VOICE }}
+          TURN_DETECTION: ${{ vars.TURN_DETECTION }}
+          ENABLE_LOOKUP: ${{ vars.ENABLE_LOOKUP }}
+          DYNAMODB_BILLING_MODE: ${{ vars.DYNAMODB_BILLING_MODE }}
+        run: |
+          set_var() { [ -n "$2" ] && echo "TF_VAR_$1=$2" >> "$GITHUB_ENV" || true; }
+          set_var llm_provider "$LLM_PROVIDER"
+          set_var llm_model "$LLM_MODEL"
+          set_var demo_mode "$DEMO_MODE"
+          set_var alert_level "$ALERT_LEVEL"
+          set_var default_member_id "$DEFAULT_MEMBER_ID"
+          set_var tts_provider "$TTS_PROVIDER"
+          set_var tts_voice "$TTS_VOICE"
+          set_var turn_detection "$TURN_DETECTION"
+          set_var enable_lookup "$ENABLE_LOOKUP"
+          set_var billing_mode "$DYNAMODB_BILLING_MODE"
+          if [ -n "$SUPPORTED_LANGUAGES" ]; then
+            # "en-US,zh-CN" -> ["en-US","zh-CN"]
+            echo "TF_VAR_supported_languages=$(jq -cn --arg s "$SUPPORTED_LANGUAGES" '$s|split(",")|map(gsub("^\\s+|\\s+$";""))')" >> "$GITHUB_ENV"
+          fi
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ vars.TF_VERSION || '1.10.5' }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        run: |
+          terraform -chdir="$DIR" init \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=${TF_VAR_project}/${{ inputs.environment }}/${{ inputs.stage }}.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION }}"
+
+      - name: terraform plan
+        if: inputs.command == 'plan' || inputs.command == 'apply'
+        run: terraform -chdir="$DIR" plan -out=tfplan
+
+      - name: terraform apply
+        if: inputs.command == 'apply'
+        run: terraform -chdir="$DIR" apply -auto-approve tfplan
+
+      - name: Turn off table deletion protection before destroy
+        if: inputs.command == 'destroy' && inputs.stage == 'foundation'
+        run: terraform -chdir="$DIR" apply -auto-approve -var deletion_protection=false
+
+      - name: terraform destroy
+        if: inputs.command == 'destroy'
+        run: terraform -chdir="$DIR" destroy -auto-approve
+
+      - name: Export outputs
+        id: out
+        if: inputs.stage == 'app' && inputs.command == 'apply'
+        run: |
+          terraform -chdir="$DIR" output -json > outputs.json
+          for k in voice_webhook_url sms_webhook_url dashboard_url; do
+            echo "$k=$(jq -r ".$k.value" outputs.json)" >> "$GITHUB_OUTPUT"
+          done

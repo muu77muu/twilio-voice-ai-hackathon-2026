@@ -1,0 +1,13 @@
+node_modules/
+app/dist/
+infra/**/.terraform/
+infra/**/.build/
+infra/**/tfplan
+infra/**/outputs.json
+*.tfstate
+*.tfstate.*
+!infra/bootstrap/.gitkeep
+.env
+.env.*
+config/seed.json
+.DS_Store

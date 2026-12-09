@@ -1,0 +1,93 @@
+# Multi-stage destroy, in reverse order of deploy:
+#   guard -> twilio (unwire number) -> app -> secrets -> foundation
+# Scope controls how far it goes. Bootstrap (state bucket + OIDC role) is never destroyed here.
+name: destroy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        type: choice
+        options: [dev, prod]
+        default: dev
+      scope:
+        description: "app = compute & APIs only (keeps data + secrets) | app+secrets | everything (also deletes the call history table)"
+        type: choice
+        options: [app, app+secrets, everything]
+        default: app
+      confirm:
+        description: Type the environment name to confirm
+        type: string
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          if [ "$CONFIRM" != "$ENVIRONMENT" ]; then
+            echo "::error::Confirmation '$CONFIRM' does not match environment '$ENVIRONMENT'."
+            exit 1
+          fi
+
+  twilio:
+    needs: guard
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Detach the Twilio number from the webhooks (keeps the number)
+        env:
+          TWILIO_ACCOUNT_SID: ${{ secrets.TWILIO_ACCOUNT_SID }}
+          TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
+          TWILIO_PHONE_NUMBER: ${{ vars.TWILIO_PHONE_NUMBER }}
+        run: bash scripts/twilio-wire.sh unwire
+
+  app:
+    needs: twilio
+    uses: ./.github/workflows/_terraform.yml
+    with:
+      stage: app
+      command: destroy
+      environment: ${{ inputs.environment }}
+    secrets: inherit
+
+  secrets:
+    needs: app
+    if: ${{ inputs.scope != 'app' }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Delete SSM parameters
+        env:
+          PREFIX: /${{ vars.PROJECT || 'guardline' }}/${{ inputs.environment }}
+        run: |
+          NAMES=$(aws ssm get-parameters-by-path --path "$PREFIX" --query 'Parameters[].Name' --output text)
+          if [ -n "$NAMES" ]; then aws ssm delete-parameters --names $NAMES; fi
+          echo "deleted: ${NAMES:-none}"
+
+  foundation:
+    needs: secrets
+    if: ${{ !cancelled() && !failure() && inputs.scope == 'everything' }}
+    uses: ./.github/workflows/_terraform.yml
+    with:
+      stage: foundation
+      command: destroy
+      environment: ${{ inputs.environment }}
+    secrets: inherit

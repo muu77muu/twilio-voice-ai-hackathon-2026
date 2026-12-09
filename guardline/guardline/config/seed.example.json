@@ -1,0 +1,20 @@
+{
+  "member": {
+    "memberId": "demo-tan",
+    "name": "Mdm Tan Siew Lan",
+    "firstName": "Mdm Tan",
+    "pronoun": "her",
+    "language": "en-US",
+    "protectionEnabled": true,
+    "country": "65",
+    "guardianNames": ["Wei Ming (son)", "Grace (daughter)"]
+  },
+  "contacts": [
+    { "phone": "+6560000001", "list": "allow", "label": "Dr Lee, family GP" },
+    { "phone": "+6560000666", "list": "block", "label": "Known scam number" }
+  ],
+  "verifiedAgents": [
+    { "organisation": "Sunrise Clinic", "code": "482915" },
+    { "organisation": "Harbour Logistics", "code": "730214" }
+  ]
+}

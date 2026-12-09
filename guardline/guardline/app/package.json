@@ -1,0 +1,33 @@
+{
+  "name": "guardline-app",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Guardline: AI call gatekeeper on Twilio ConversationRelay + AWS Lambda",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts",
+    "seed": "tsx scripts/seed.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/bedrock-sdk": "^1.2.1",
+    "@anthropic-ai/sdk": "^1.18.0"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-apigatewaymanagementapi": "^3.1187.0",
+    "@aws-sdk/client-dynamodb": "^3.1187.0",
+    "@aws-sdk/client-ssm": "^3.1187.0",
+    "@aws-sdk/lib-dynamodb": "^3.1187.0",
+    "@types/aws-lambda": "^8.10.164",
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.23.0",
+    "twilio": "^6.4.0",
+    "typescript": "~5.9.3"
+  }
+}

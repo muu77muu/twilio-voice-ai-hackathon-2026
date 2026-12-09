@@ -1,0 +1,105 @@
+import type { APIGatewayProxyEventV2, APIGatewayProxyStructuredResultV2 } from "aws-lambda";
+import * as db from "../lib/db.js";
+import { config } from "../lib/config.js";
+import { forbidden, verifiedTwilioParams, xml } from "../lib/http.js";
+import { isWithheld, maskPhone, normalizePhone } from "../lib/phone.js";
+import * as twiml from "../lib/twiml.js";
+import { HELP_TEXT, parseCommand } from "../agent/commands.js";
+import type { CallRef, Member } from "../types.js";
+
+/** POST /twilio/sms — guardian / member SMS commands (workflow M3). */
+export async function handler(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyStructuredResultV2> {
+  const p = await verifiedTwilioParams(event);
+  if (!p) return forbidden();
+
+  const reply = (text: string) => xml(twiml.response(twiml.message(text)));
+  const from = normalizePhone(p.From);
+  const to = normalizePhone(p.To);
+
+  const line = await db.getMemberByLine(to);
+  const roles = await db.getRoles(from);
+  const role = roles.find((r) => r.memberId === line?.memberId) ?? roles[0];
+  if (!role) {
+    return reply(`This is ${config.appName}, a call-screening service. This number only accepts commands from registered family members.`);
+  }
+  const member = (line?.memberId === role.memberId ? line : await db.getMember(role.memberId)) as Member | undefined;
+  if (!member) return reply("Account not found.");
+  const isGuardian = role.role === "guardian";
+
+  const cmd = parseCommand(p.Body ?? "", member.country);
+  const recent = await db.listCallRefs(member.memberId, 5);
+  const lastScreened = recent.find((r) => r.mode === "screening" && !isWithheld(r.from));
+
+  switch (cmd.kind) {
+    case "help":
+      return reply(HELP_TEXT);
+
+    case "status": {
+      const lines = recent.slice(0, 3).map(describe);
+      return reply(
+        `${config.appName} is ${member.protectionEnabled ? "ON" : "PAUSED"} for ${member.firstName}.\n` +
+          (lines.length ? `Recent:\n${lines.join("\n")}` : "No recent calls."),
+      );
+    }
+
+    case "details": {
+      const r = recent.find((x) => x.mode === "screening");
+      if (!r) return reply("No screened calls yet.");
+      return reply(
+        [
+          describe(r),
+          r.purpose ? `About: ${r.purpose}` : "",
+          r.flags.length ? `Flags: ${r.flags.join("; ")}` : "No red flags.",
+          r.message ? `Message: ${r.message}` : "",
+          r.verifiedAgent ? `Verified AI agent: ${r.verifiedAgent}` : "",
+          `Number: ${r.from}`,
+        ]
+          .filter(Boolean)
+          .join("\n"),
+      );
+    }
+
+    case "trust":
+    case "block": {
+      if (!isGuardian) return reply("Only family guardians can change the trusted/blocked lists.");
+      const target = cmd.phone ?? lastScreened?.from;
+      if (!target) return reply(`No number to ${cmd.kind}. Send ${cmd.kind.toUpperCase()} followed by a number.`);
+      const label = cmd.phone ? undefined : lastScreened?.claimedIdentity;
+      await db.putContact(member.memberId, { phone: target, list: cmd.kind === "trust" ? "allow" : "block", label });
+      return reply(
+        cmd.kind === "trust"
+          ? `OK. ${target}${label ? ` (${label})` : ""} will ring straight through to ${member.firstName}.`
+          : `OK. ${target}${label ? ` (${label})` : ""} is blocked for ${member.firstName}.`,
+      );
+    }
+
+    case "remove":
+      if (!isGuardian) return reply("Only family guardians can change the lists.");
+      await db.deleteContact(member.memberId, cmd.phone);
+      return reply(`OK. ${cmd.phone} removed from ${member.firstName}'s lists.`);
+
+    case "pause":
+    case "resume":
+      if (!isGuardian) return reply("Only family guardians can pause screening.");
+      await db.setProtection(member.memberId, cmd.kind === "resume");
+      return reply(
+        cmd.kind === "resume"
+          ? `${config.appName} is back ON for ${member.firstName}.`
+          : `${config.appName} is PAUSED for ${member.firstName}. All calls ring through. Send RESUME to turn it back on.`,
+      );
+
+    default:
+      return reply(`Sorry, I didn't understand that.\n${HELP_TEXT}`);
+  }
+}
+
+function describe(r: CallRef): string {
+  const when = new Date(r.createdAt).toLocaleString("en-SG", {
+    timeZone: "Asia/Singapore",
+    day: "numeric",
+    month: "short",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+  return `${when} ${maskPhone(r.from)} ${r.claimedIdentity ?? ""} - ${r.outcome} (${r.band} ${r.score})`.replace(/\s+/g, " ");
+}

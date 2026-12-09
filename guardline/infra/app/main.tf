@@ -69,6 +69,7 @@ locals {
     TTS_PROVIDER         = var.tts_provider
     TTS_VOICE            = var.tts_voice
     TURN_DETECTION       = tostring(var.turn_detection)
+    RATE_LIMITS          = jsonencode(var.rate_limits)
     NODE_OPTIONS         = "--enable-source-maps"
   }
 }

@@ -1,17 +1,41 @@
 import { config, getSecrets } from "./config.js";
 import { sendSms } from "./twilio.js";
-import { maskPhone } from "./phone.js";
+import { isWithheld, maskPhone } from "./phone.js";
+import { hitLimit } from "./rateLimit.js";
 import { DECISION_LABEL } from "../agent/risk.js";
 import type { CallRecord, Member } from "../types.js";
 
 export async function smsTo(member: Member, to: string, body: string): Promise<void> {
   if (!to) return;
+  // Family-wide texting budget: a flood of calls can't turn into a flood of paid texts.
+  const budget = await hitLimit("smsPerFamilyHour", member.memberId);
+  if (!budget.allowed) {
+    if (!budget.justExceeded) {
+      console.warn("SMS budget exhausted; dropping text", member.memberId);
+      return;
+    }
+    body = `${config.appName}: unusually many alerts for ${member.firstName} this hour, so texts are paused for now. Everything is still on the dashboard.`;
+  }
   const s = await getSecrets();
   await sendSms({ accountSid: s.twilioAccountSid, authToken: s.twilioAuthToken }, member.shieldNumber, to, body);
 }
 
 export async function notifyGuardians(member: Member, body: string): Promise<void> {
   await Promise.all(member.guardians.map((g) => smsTo(member, g.phone, body)));
+}
+
+/**
+ * Guardian alert about a specific caller, at most once per caller per hour: the family already
+ * knows, and repeat calls shouldn't become repeat texts. Withheld numbers all look alike, so they
+ * aren't de-duplicated (the family texting budget still applies).
+ */
+export async function alertGuardiansAboutCaller(member: Member, from: string, body: string): Promise<void> {
+  if (!isWithheld(from) && !(await hitLimit("alertsPerCallerHour", `${member.memberId}#${from}`)).allowed) return;
+  await notifyGuardians(member, body);
+}
+
+export function repeatCallerText(member: Member, from: string, limit: number): string {
+  return `${config.appName}: ${maskPhone(from)} has called ${member.firstName} more than ${limit} times in an hour. Further calls from it are being turned away for now. Reply BLOCK <PIN> to block it permanently.`;
 }
 
 /**

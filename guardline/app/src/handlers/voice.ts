@@ -9,7 +9,8 @@ import * as twiml from "../lib/twiml.js";
 import { advisorGreeting, screeningGreeting } from "../agent/prompts.js";
 import { band, buildEvidence, decisionState, priorSignals } from "../agent/risk.js";
 import { toCallRef } from "../lib/finalize.js";
-import { guardianAlertText, notifyGuardians } from "../lib/notify.js";
+import { alertGuardiansAboutCaller, guardianAlertText, notifyGuardians, repeatCallerText } from "../lib/notify.js";
+import { hitLimit } from "../lib/rateLimit.js";
 import { safeToDial } from "../lib/routing.js";
 import type { CallMode, CallRecord, Member, Outcome } from "../types.js";
 
@@ -45,6 +46,14 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
     return xml(relayTwiml(callId, member, "advisor"));
   }
 
+  // Repeat-call limit: every screened call costs relay minutes and AI tokens, and hammering the
+  // line is itself a red flag. Rejecting unanswered costs nothing. The family hears about it once.
+  const rate = await hitLimit("callsPerCallerHour", `${member.memberId}#${from}`);
+  if (!rate.allowed) {
+    if (rate.justExceeded) await notifyGuardians(member, repeatCallerText(member, from, rate.limit)).catch(() => {});
+    return xml(twiml.response(twiml.reject()));
+  }
+
   // Screening paused by a guardian (PAUSE + PIN): ring through, if that's safe.
   if (!member.protectionEnabled) return xml(await directDial(member));
 
@@ -58,7 +67,7 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
   const reports = isWithheld(from) ? 0 : await db.getCommunityReports(from);
   if (reports >= config.communityAutoReject) {
     const call = await logQuickOutcome(member, from, to, callSid, "auto_rejected", undefined, reports);
-    await notifyGuardians(member, guardianAlertText(call, member)).catch(() => {});
+    await alertGuardiansAboutCaller(member, from, guardianAlertText(call, member)).catch(() => {});
     return xml(twiml.response(twiml.say("Sorry, this call can't be completed. Goodbye.") + twiml.hangup()));
   }
 

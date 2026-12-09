@@ -151,6 +151,8 @@ export interface CallRecord {
   pinVerified?: boolean;
   /** Advisor mode: the agent asked for the PIN, so the next 4-8 digit run is treated as an attempt. */
   awaitingPin?: boolean;
+  /** Advisor mode: notify_guardians texts sent this call (capped). */
+  guardianNotifies?: number;
   language?: string;
   finalized?: boolean;
   handoff?: Handoff;

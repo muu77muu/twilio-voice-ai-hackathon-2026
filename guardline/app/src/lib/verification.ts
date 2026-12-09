@@ -4,6 +4,8 @@ import { createOutboundCall } from "./twilio.js";
 import { notifyGuardians, smsTo } from "./notify.js";
 import { safeToDial } from "./routing.js";
 import { officialLine } from "./officialLine.js";
+import { hitLimit } from "./rateLimit.js";
+import type { LimitName } from "./config.js";
 import { toCallRef } from "./finalize.js";
 import { buildEvidence, decisionState } from "../agent/risk.js";
 import type { CallRecord, Member, Organisation, VerificationStatus } from "../types.js";
@@ -52,6 +54,20 @@ export async function startVerification(call: CallRecord, member: Member): Promi
   if (!(await safeToDial(member, org.officialNumber))) {
     await resolveVerification(v.id, "unresolved", "Official number failed the routing safety check");
     return;
+  }
+  // Outbound calls cost money and use an organisation's hotline: cap them per organisation (so
+  // Guardline can't be used to flood a hotline), per family and per caller. Stops at the first cap hit.
+  const caps: [LimitName, string][] = [
+    ["verifyCallsPerOrgDay", org.slug],
+    ["verifyCallsPerFamilyDay", member.memberId],
+    ["verifyCallsPerCallerDay", `${member.memberId}#${call.from}`],
+  ];
+  for (const [name, key] of caps) {
+    if (!(await hitLimit(name, key)).allowed) {
+      console.warn("Verification call limit reached", name, key);
+      await resolveVerification(v.id, "unresolved", "Daily limit for verification calls reached");
+      return;
+    }
   }
   const s = await getSecrets();
   const base = `${config.httpBaseUrl}/twilio/verify`;

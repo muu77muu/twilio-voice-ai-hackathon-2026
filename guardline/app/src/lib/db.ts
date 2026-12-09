@@ -29,7 +29,8 @@ import type { CallRecord, CallRef, Contact, Member, Organisation, PinGuardState,
  *   CASE#<orgSlug>#<ref>    REGISTRY                   { memberId, purpose }  (simulated org case-reference API)
  *   VERIFY#<id>             META                       { callId, memberId, verification }
  *   MEMBER#<id>             PINGUARD#<kind>            PinGuardState  (wrong-PIN rate limiting)
- *   CALL#<id>               DTMF#<ts>#<rand>           { digit }      (keypad PIN entry in progress; deleted on #)
+ *   CALL#<id>               DTMF#<seq>                 { digit }      (keypad PIN entry in progress; deleted on #)
+ *   RATE#<scope>#<key>      W#<windowStart>            { n }          (fixed-window abuse / cost limits)
  */
 
 const doc = DynamoDBDocumentClient.from(new DynamoDBClient({}), {
@@ -411,4 +412,21 @@ export async function takeDtmfDigits(callId: string): Promise<string> {
   const items = (res.Items ?? []) as { sk: string; digit: string }[];
   await Promise.all(items.map((i) => doc.send(new DeleteCommand({ TableName: T(), Key: { pk: `CALL#${callId}`, sk: i.sk } }))));
   return items.map((i) => i.digit).join("").slice(-12);
+}
+
+// ---------- Rate limits ----------
+/** Atomically counts one event in the current fixed window and returns the new count. */
+export async function hitRateWindow(scope: string, key: string, windowSec: number): Promise<number> {
+  const now = Math.floor(Date.now() / 1000);
+  const windowStart = now - (now % windowSec);
+  const res = await doc.send(
+    new UpdateCommand({
+      TableName: T(),
+      Key: { pk: `RATE#${scope}#${key}`, sk: `W#${windowStart}` },
+      UpdateExpression: "ADD n :one SET expiresAt = :exp",
+      ExpressionAttributeValues: { ":one": 1, ":exp": windowStart + windowSec + 3600 },
+      ReturnValues: "UPDATED_NEW",
+    }),
+  );
+  return Number(res.Attributes?.n ?? 1);
 }

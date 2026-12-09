@@ -8,6 +8,7 @@ import { HELP_TEXT, PRIVILEGED, parseCommand } from "../agent/commands.js";
 import { DECISION_LABEL } from "../agent/risk.js";
 import { LOCK_ALERT, attemptPin, pinLocked } from "../agent/pin.js";
 import { notifyGuardians } from "../lib/notify.js";
+import { hitLimit } from "../lib/rateLimit.js";
 import type { CallRef, Member } from "../types.js";
 
 /** POST /twilio/sms — guardian / member SMS commands (workflow M3). */
@@ -23,6 +24,8 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
   const roles = await db.getRoles(from);
   const role = roles.find((r) => r.memberId === line?.memberId) ?? roles[0];
   if (!role) {
+    // Each auto-reply is a paid text: answer an unknown number at most once a day.
+    if (!(await hitLimit("strangerSmsRepliesPerDay", from)).allowed) return xml(twiml.response(""));
     return reply(`This is ${config.appName}, a call-screening service. This number only accepts commands from registered family members.`);
   }
   const member = (line?.memberId === role.memberId ? line : await db.getMember(role.memberId)) as Member | undefined;

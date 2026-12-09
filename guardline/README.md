@@ -91,7 +91,20 @@ Create environment **`dev`** (and `prod` if you want) under *Settings → Enviro
 | Secret | `MEMBER_PUBLIC_NUMBERS` | optional: old public numbers that forward all calls to Guardline |
 | Secret | `HARBOUR_BANK_VERIFY_PHONE` | optional: a teammate's phone acting as the fictional bank's official line, so the verification callback really rings. Empty = simulated desk in demo mode; otherwise the claim is reported as unconfirmed |
 
-Optional variables: `LLM_PROVIDER`, `LLM_MODEL` (default `claude-haiku-5-5`; on Bedrock use a Bedrock model / inference-profile ID), `DEMO_MODE`, `DEFAULT_MEMBER_ID`, `ALERT_LEVEL`, `SUPPORTED_LANGUAGES` (e.g. `en-US,zh-CN`), `TTS_PROVIDER`, `TTS_VOICE`, `TURN_DETECTION`, `ENABLE_LOOKUP`, `DYNAMODB_BILLING_MODE`, `TF_VERSION`, `PROJECT`.
+Optional variables: `LLM_PROVIDER`, `LLM_MODEL` (default `claude-haiku-5-5`; on Bedrock use a Bedrock model / inference-profile ID), `DEMO_MODE`, `DEFAULT_MEMBER_ID`, `ALERT_LEVEL`, `SUPPORTED_LANGUAGES` (e.g. `en-US,zh-CN`), `TTS_PROVIDER`, `TTS_VOICE`, `TURN_DETECTION`, `ENABLE_LOOKUP`, `DYNAMODB_BILLING_MODE`, `RATE_LIMITS`, `TF_VERSION`, `PROJECT`.
+
+**Abuse and cost limits** (defaults; override any subset with the variable `RATE_LIMITS`, a JSON object such as `{"callsPerCallerHour":10}`):
+
+| Limit | Default | When exceeded |
+|---|---|---|
+| `callsPerCallerHour` | 6 per caller per family | Call rejected unanswered (`<Reject>`, not billed); family told once |
+| `strangerSmsRepliesPerDay` | 1 per unknown number | No further auto-replies |
+| `smsPerFamilyHour` | 30 texts | One "texts paused" notice, then texts are dropped (dashboard still updates) |
+| `alertsPerCallerHour` | 1 per caller | Repeat alerts about the same number suppressed (withheld numbers exempt) |
+| `verifyCallsPerOrgDay` / `PerFamilyDay` / `PerCallerDay` | 20 / 10 / 2 | No outbound call; the claim is reported as unconfirmed with the official contact details |
+| `advisorNotifiesPerCall` | 2 | `notify_guardians` refused for the rest of the call |
+
+Limits fail open: if the counter store is unavailable, calls still go through.
 
 **`DEMO_MODE` is off by default.** Set the variable `DEMO_MODE=true` **only for the judge demo**. It turns on three things: pressing `*` switches any caller into advisor mode; "connect" is simulated when `MEMBER_PHONE` is empty; and the fictional organisations (`sim:` numbers, synthetic case references such as `HB-4471`) are answered by a simulated desk. With it off, nothing is simulated: Guardline never claims a connection or a verification result that didn't really happen. It takes a message, or gives the member the organisation's official contact details.
 

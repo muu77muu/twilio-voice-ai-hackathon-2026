@@ -559,3 +559,95 @@ test("dashboard page: CSP pins the exact inline script and style, and forbids fr
   assert.match(csp, /frame-ancestors 'none'/);
   assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval/);
 });
+
+// ---------------- Abuse / cost limits ----------------
+const notify = await import("../src/lib/notify.js");
+
+async function withLimits(overrides: Partial<typeof config.limits>, fn: () => Promise<void>) {
+  const saved = { ...config.limits };
+  Object.assign(config.limits, overrides);
+  try {
+    await fn();
+  } finally {
+    Object.assign(config.limits, saved);
+  }
+}
+
+test("limits: a number calling too often is rejected unanswered; the family is told once", async () => {
+  sms.length = 0;
+  const caller = "+6569990001";
+  const limit = config.limits.callsPerCallerHour;
+  for (let i = 0; i < limit; i++) {
+    const r = await voice.handler(twilioPost("/twilio/voice", { CallSid: `CA_rep${i}`, From: caller, To: SHIELD }));
+    assert.match(String(r.body), /<ConversationRelay/);
+  }
+  const over1 = await voice.handler(twilioPost("/twilio/voice", { CallSid: "CA_rep_x", From: caller, To: SHIELD }));
+  const over2 = await voice.handler(twilioPost("/twilio/voice", { CallSid: "CA_rep_y", From: caller, To: SHIELD }));
+  assert.match(String(over1.body), /<Reject reason="busy"\/>/);
+  assert.match(String(over2.body), /<Reject reason="busy"\/>/);
+  assert.equal(sms.filter((s) => s.to === GUARDIAN && /more than \d+ times in an hour/.test(s.body)).length, 1);
+  // The member's own phone is never rate limited.
+  const member = await voice.handler(twilioPost("/twilio/voice", { CallSid: "CA_rep_m", From: MEMBER_CALLS_FROM, To: SHIELD }));
+  assert.match(String(member.body), /<ConversationRelay/);
+});
+
+test("limits: an unknown number texting the line gets one auto-reply a day", async () => {
+  const stranger = "+6569990002";
+  const first = await smsIncoming.handler(twilioPost("/twilio/sms", { From: stranger, To: SHIELD, Body: "hello?" }));
+  const second = await smsIncoming.handler(twilioPost("/twilio/sms", { From: stranger, To: SHIELD, Body: "hello??" }));
+  assert.match(String(first.body), /<Message>/);
+  assert.doesNotMatch(String(second.body), /<Message>/);
+});
+
+test("limits: family texting budget sends one 'paused' notice, then drops", () =>
+  withLimits({ smsPerFamilyHour: 2 }, async () => {
+    sms.length = 0;
+    const fam = { ...baseMember, memberId: "budget-family", guardians: [{ name: "Bo", phone: "+6590000888" }] };
+    for (let i = 0; i < 5; i++) await notify.notifyGuardians(fam, `alert ${i}`);
+    const got = sms.filter((s) => s.to === "+6590000888").map((s) => s.body);
+    assert.equal(got.length, 3);
+    assert.deepEqual(got.slice(0, 2), ["alert 0", "alert 1"]);
+    assert.match(got[2]!, /texts are paused/);
+  }));
+
+test("limits: repeat alerts about the same caller are suppressed; withheld callers aren't merged", async () => {
+  sms.length = 0;
+  const fam = { ...baseMember, memberId: "dedupe-family", guardians: [{ name: "Cy", phone: "+6590000999" }] };
+  await notify.alertGuardiansAboutCaller(fam, "+6569990003", "blocked #1");
+  await notify.alertGuardiansAboutCaller(fam, "+6569990003", "blocked #2");
+  await notify.alertGuardiansAboutCaller(fam, "anonymous", "withheld #1");
+  await notify.alertGuardiansAboutCaller(fam, "anonymous", "withheld #2");
+  assert.deepEqual(sms.filter((s) => s.to === "+6590000999").map((s) => s.body), ["blocked #1", "withheld #1", "withheld #2"]);
+});
+
+test("limits: verification calls are capped (here per organisation); the claim is reported unconfirmed", () =>
+  withLimits({ verifyCallsPerOrgDay: 0 }, async () => {
+    sms.length = 0;
+    outboundCalls.length = 0;
+    const res = await voice.handler(twilioPost("/twilio/voice", { CallSid: "CA_cap", From: "+6569990004", To: SHIELD }));
+    const callId = callIdOf(res.body);
+    await db.updateCall(callId, {
+      outcome: "verifying",
+      claimedCategory: "bank",
+      verification: { id: "v-cap", orgSlug: "real-test-bank", orgName: "Real Test Bank", method: "callback", status: "pending", claim: "card", createdAt: Date.now() },
+    });
+    await finalizeCall(callId);
+    assert.equal(outboundCalls.length, 0, "no outbound call once the cap is reached");
+    const call = await db.getCall(callId);
+    assert.equal(call?.verification?.status, "unresolved");
+    assert.match(call?.verification?.detail ?? "", /limit/);
+    assert.ok(sms.some((s) => s.to === GUARDIAN && /Couldn't confirm/.test(s.body)));
+  }));
+
+test("limits: RATE_LIMITS overrides are validated", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const out = execFileSync(
+    process.execPath,
+    ["--import", "tsx", "-e", "import('./src/lib/config.ts').then(m=>console.log(JSON.stringify(m.config.limits)))"],
+    { env: { ...process.env, RATE_LIMITS: '{"callsPerCallerHour":10,"bogus":3,"smsPerFamilyHour":-1}' }, encoding: "utf8" },
+  );
+  const limits = JSON.parse(out.trim().split("\n").at(-1)!);
+  assert.equal(limits.callsPerCallerHour, 10);
+  assert.equal(limits.smsPerFamilyHour, 30, "negative values ignored");
+  assert.equal(limits.bogus, undefined, "unknown keys ignored");
+});

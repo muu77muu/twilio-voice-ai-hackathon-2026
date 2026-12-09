@@ -80,6 +80,7 @@ jobs:
           TURN_DETECTION: ${{ vars.TURN_DETECTION }}
           ENABLE_LOOKUP: ${{ vars.ENABLE_LOOKUP }}
           DYNAMODB_BILLING_MODE: ${{ vars.DYNAMODB_BILLING_MODE }}
+          RATE_LIMITS: ${{ vars.RATE_LIMITS }}
         run: |
           set_var() { [ -n "$2" ] && echo "TF_VAR_$1=$2" >> "$GITHUB_ENV" || true; }
           set_var llm_provider "$LLM_PROVIDER"
@@ -92,6 +93,8 @@ jobs:
           set_var turn_detection "$TURN_DETECTION"
           set_var enable_lookup "$ENABLE_LOOKUP"
           set_var billing_mode "$DYNAMODB_BILLING_MODE"
+          # JSON object, e.g. {"callsPerCallerHour":10}
+          set_var rate_limits "$RATE_LIMITS"
           if [ -n "$SUPPORTED_LANGUAGES" ]; then
             # "en-US,zh-CN" -> ["en-US","zh-CN"]
             echo "TF_VAR_supported_languages=$(jq -cn --arg s "$SUPPORTED_LANGUAGES" '$s|split(",")|map(gsub("^\\s+|\\s+$";""))')" >> "$GITHUB_ENV"

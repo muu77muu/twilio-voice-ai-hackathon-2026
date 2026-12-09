@@ -31,6 +31,11 @@ export function hangup(): string {
   return "<Hangup/>";
 }
 
+/** Rejects without answering: the caller hears busy and no call minutes are billed. */
+export function reject(): string {
+  return `<Reject reason="busy"/>`;
+}
+
 export function pause(seconds: number): string {
   return `<Pause length="${seconds}"/>`;
 }

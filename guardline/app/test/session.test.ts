@@ -323,3 +323,15 @@ test("production: no ring-through number means connect is refused and a message 
     assert.equal(store.call.outcome, "message");
     assert.equal(endOf(sent)?.action, "message");
   }));
+
+test("advisor: notify_guardians is capped per call", async () => {
+  const store = memoryStore({ mode: "advisor" });
+  const notes: string[] = [];
+  const tool = { name: "notify_guardians", input: { summary: "Worried about a call." } };
+  await runTurn(
+    deps(store, fakeLlm([{ tools: [tool] }, { tools: [tool] }, { tools: [tool] }, { text: "Your family already has the message." }]), [], notes),
+    { callId: "c1", member, userText: "Please tell my family, and tell them again, and again." },
+  );
+  assert.equal(notes.length, config.limits.advisorNotifiesPerCall);
+  assert.equal(store.call.guardianNotifies, config.limits.advisorNotifiesPerCall);
+});

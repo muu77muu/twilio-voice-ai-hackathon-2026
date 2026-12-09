@@ -117,3 +117,13 @@ variable "turn_detection" {
   type        = bool
   default     = false
 }
+
+variable "rate_limits" {
+  description = <<-EOT
+    Overrides for abuse / cost limits (any subset; unset keys use the app defaults):
+    callsPerCallerHour (6), strangerSmsRepliesPerDay (1), smsPerFamilyHour (30), alertsPerCallerHour (1),
+    verifyCallsPerFamilyDay (10), verifyCallsPerCallerDay (2), verifyCallsPerOrgDay (20), advisorNotifiesPerCall (2).
+  EOT
+  type        = map(number)
+  default     = {}
+}

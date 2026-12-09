@@ -408,11 +408,15 @@ async function executeTool(
     case "notify_guardians": {
       const summary = str("summary") ?? "Asked for help with a possible scam.";
       const urgent = input.urgent === true;
+      const sent = call.guardianNotifies ?? 0;
+      if (sent >= config.limits.advisorNotifiesPerCall) {
+        return { isError: true, content: "The family has already been texted about this call. Tell them their family already has the message.", patch: {} };
+      }
       await deps.notifyGuardians(
         member,
         `${urgent ? "URGENT: " : ""}${config.appName}: ${member.firstName} called for scam advice. ${summary}${urgent ? " Please call them now." : ""}`,
       );
-      return { content: "Family has been sent a text message.", patch: {} };
+      return { content: "Family has been sent a text message.", patch: { guardianNotifies: sent + 1 } };
     }
 
     case "get_recent_calls": {

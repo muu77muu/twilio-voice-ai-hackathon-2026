@@ -1,5 +1,23 @@
 import { SSMClient, GetParametersByPathCommand } from "@aws-sdk/client-ssm";
 
+const DEFAULT_LIMITS = {
+  /** Inbound calls from one number to one family per hour (each costs relay minutes + AI). */
+  callsPerCallerHour: 6,
+  /** Auto-replies to unregistered numbers texting the Guardline line, per number per day. */
+  strangerSmsRepliesPerDay: 1,
+  /** All outbound texts for one family per hour. */
+  smsPerFamilyHour: 30,
+  /** Guardian alerts about the same caller number per hour (repeats are suppressed). */
+  alertsPerCallerHour: 1,
+  /** Outbound verification calls. Per organisation stops Guardline being used to flood a hotline. */
+  verifyCallsPerFamilyDay: 10,
+  verifyCallsPerCallerDay: 2,
+  verifyCallsPerOrgDay: 20,
+  /** notify_guardians uses per advisor call. */
+  advisorNotifiesPerCall: 2,
+};
+export type LimitName = keyof typeof DEFAULT_LIMITS;
+
 /** Non-secret configuration, injected as Lambda environment variables by Terraform. */
 export const config = {
   appName: env("APP_NAME", "Guardline"),
@@ -37,6 +55,8 @@ export const config = {
   ttsVoice: env("TTS_VOICE", ""),
   turnDetection: env("TURN_DETECTION", "false") === "true",
   maxCallerTurns: num("MAX_CALLER_TURNS", 8),
+  /** Abuse / cost limits. Override any subset with RATE_LIMITS='{"callsPerCallerHour":10}'. */
+  limits: { ...DEFAULT_LIMITS, ...jsonNumbers("RATE_LIMITS") },
 };
 
 export interface Secrets {
@@ -100,6 +120,21 @@ async function loadSecrets(): Promise<Secrets> {
 function env(name: string, fallback: string): string {
   const v = process.env[name];
   return v === undefined || v === "" ? fallback : v;
+}
+
+/** Parses a JSON object of numbers from an env var; invalid entries are ignored. */
+function jsonNumbers(name: string): Partial<Record<LimitName, number>> {
+  const raw = process.env[name];
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return Object.fromEntries(
+      Object.entries(parsed).filter(([k, v]) => k in DEFAULT_LIMITS && typeof v === "number" && Number.isFinite(v) && v >= 0),
+    ) as Partial<Record<LimitName, number>>;
+  } catch {
+    console.error(`Ignoring invalid ${name} (expected a JSON object of numbers)`);
+    return {};
+  }
 }
 
 function num(name: string, fallback: number): number {

@@ -1,5 +1,5 @@
 import * as db from "./db.js";
-import { guardianAlertText, memberText, notifyGuardians, shouldAlertGuardians, smsTo } from "./notify.js";
+import { alertGuardiansAboutCaller, guardianAlertText, memberText, shouldAlertGuardians, smsTo } from "./notify.js";
 import { isWithheld } from "./phone.js";
 import { startVerification } from "./verification.js";
 import type { CallRecord, CallRef, Outcome } from "../types.js";
@@ -58,7 +58,7 @@ export async function finalizeCall(callId: string, override?: Outcome): Promise<
   }
 
   const sends: Promise<void>[] = [];
-  if (shouldAlertGuardians(call)) sends.push(notifyGuardians(member, guardianAlertText(call, member)));
+  if (shouldAlertGuardians(call)) sends.push(alertGuardiansAboutCaller(member, call.from, guardianAlertText(call, member)));
   const mt = memberText(call, member);
   const memberPhone = member.phone || member.callerIds[0];
   if (mt && memberPhone) sends.push(smsTo(member, memberPhone, mt));

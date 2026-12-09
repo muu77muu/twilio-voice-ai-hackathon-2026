@@ -133,6 +133,7 @@ locals {
     relayAction  = { memory = 256, timeout = 15 }
     smsIncoming  = { memory = 256, timeout = 10 }
     dashboard    = { memory = 256, timeout = 10 }
+    verifyCall   = { memory = 256, timeout = 15 }
     wsConnect    = { memory = 256, timeout = 10 }
     wsDisconnect = { memory = 256, timeout = 15 }
     # Streams Claude and waits for the closing line to play before ending the session.
@@ -222,6 +223,7 @@ locals {
     "POST /twilio/voice"        = "voice"
     "POST /twilio/relay-action" = "relayAction"
     "POST /twilio/sms"          = "smsIncoming"
+    "POST /twilio/verify"       = "verifyCall"
     "GET /dashboard"            = "dashboard"
     "GET /dashboard/data"       = "dashboard"
   }

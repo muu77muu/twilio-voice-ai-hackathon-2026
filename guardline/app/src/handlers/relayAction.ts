@@ -4,6 +4,7 @@ import { config } from "../lib/config.js";
 import { forbidden, verifiedTwilioParams, xml } from "../lib/http.js";
 import { finalizeCall } from "../lib/finalize.js";
 import * as twiml from "../lib/twiml.js";
+import { safeToDial } from "../lib/routing.js";
 import type { Handoff } from "../types.js";
 
 /**
@@ -46,7 +47,7 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
     const call = await db.getCall(handoff.callId, true);
     const member = call && (await db.getMember(call.memberId));
     if (!call || !member) return xml(twiml.response(twiml.hangup()));
-    if (config.demoMode && (!member.phone || member.phone === "+0")) {
+    if (!member.phone) {
       await finalizeCall(call.callId, "connected");
       return xml(
         twiml.response(
@@ -54,6 +55,13 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
             twiml.hangup(),
         ),
       );
+    }
+    if (!(await safeToDial(member, member.phone))) {
+      // Loop guard: never ring a number that forwards back into Guardline.
+      console.error("Refusing to dial: ring-through number routes back into Guardline", call.memberId);
+      await db.updateCall(call.callId, { message: `Wanted to reach you: ${call.summary || call.claimedIdentity || "caller"}` });
+      await finalizeCall(call.callId, "message");
+      return xml(twiml.response(twiml.say("Sorry, they can't take your call right now. I've passed on your details. Goodbye.") + twiml.hangup()));
     }
     const base = `${config.httpBaseUrl}/twilio/relay-action`;
     return xml(

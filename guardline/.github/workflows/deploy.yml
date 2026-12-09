@@ -165,12 +165,18 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
-      - name: Seed demo family + verified agent registry
+      - name: Seed demo family, organisation directory + case register
         env:
           TABLE_NAME: ${{ vars.PROJECT || 'guardline' }}-${{ inputs.environment || 'dev' }}
           SHIELD_NUMBER: ${{ vars.TWILIO_PHONE_NUMBER }}
           MEMBER_PHONE: ${{ secrets.MEMBER_PHONE }}
+          MEMBER_CALLER_IDS: ${{ secrets.MEMBER_CALLER_IDS }}
+          MEMBER_PUBLIC_NUMBERS: ${{ secrets.MEMBER_PUBLIC_NUMBERS }}
           GUARDIAN_PHONES: ${{ secrets.GUARDIAN_PHONES }}
+          DASHBOARD_TOKEN: ${{ secrets.DASHBOARD_TOKEN }}
+          GUARDIAN_PIN: ${{ secrets.GUARDIAN_PIN }}
+          MEMBER_PIN: ${{ secrets.MEMBER_PIN }}
+          HARBOUR_BANK_VERIFY_PHONE: ${{ secrets.HARBOUR_BANK_VERIFY_PHONE }}
         run: |
           FILE=../config/seed.json
           [ -f "$FILE" ] || FILE=../config/seed.example.json
@@ -197,5 +203,5 @@ jobs:
           {
             echo "### Guardline deployed"
             echo "- Call: \`$NUMBER\`"
-            echo "- Dashboard: \`$DASHBOARD_URL?token=<DASHBOARD_TOKEN>\`"
+            echo "- Dashboard: \`$DASHBOARD_URL#token=<DASHBOARD_TOKEN>\`"
           } >> "$GITHUB_STEP_SUMMARY"

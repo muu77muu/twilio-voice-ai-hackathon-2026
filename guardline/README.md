@@ -2,24 +2,24 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Guardline is a real-time voice agent that **answers unknown calls for people who are vulnerable to phone scams**. It screens each caller the way a sharp, polite receptionist would. Legitimate callers get through with a spoken summary. Scammers get shut out without learning anything. The family gets a text explaining what happened.
+Guardline is an AI **trust intermediary** between vulnerable people and callers whose identity hasn't been established. It answers the phone, works out who the caller claims to be, and **resolves the uncertainty instead of guessing**: it checks claims against an organisation directory, verifies them through the organisation's *official* channel (including phoning the organisation itself), and coordinates a safe next step with the family. The protected person never has to make the security decision themselves.
 
 Built for the **Twilio Voice AI Hackathon** (Track 1: Voice AI Agent) with **Twilio ConversationRelay**, **Claude**, and **AWS serverless**.
 
-> Guardline is an independent project and sends people *to* the official 1799 helpline ("ScamShield", Singapore's official government anti-scam suite)
+> "ScamShield" is Singapore's official government anti-scam suite (app + 1799 helpline). Guardline is an independent project and sends people *to* the official 1799 helpline.
 
 ## What it does
 
 | | |
 |---|---|
-| **Screens unknown callers** | Asks who's calling, from where, why, and for a callback number, one natural question at a time, interruptible at any moment |
-| **Scores scam risk live** | Rule engine (OTP / transfer / remote-access requests, authority impersonation, threats, secrecy…) + Claude's own assessment + caller-ID priors + community reports |
-| **Can't be talked into it** | The server refuses to connect high-risk callers even if the model asks to; the agent never reveals anything about the person it protects |
-| **Connects legit callers** | Bridges the call with a whisper: *"Guardline here. Connecting you with Nurse Amy from Dr Lee's clinic."* |
-| **Verifies AI callers** | Automated agents prove identity with an organisation + code from a verified-agent registry (a stand-in for signed agent credentials) |
-| **Advisor mode** | The protected person can call Guardline and ask "is this a scam?", get calm advice, and have their family alerted |
-| **Family in the loop** | SMS alerts; reply `TRUST`, `BLOCK`, `DETAILS`, `PAUSE`, `RESUME`, `STATUS`; live dashboard |
-| **Community intelligence** | Numbers blocked as scams in one family raise the risk for every family |
+| **No bypass** | The Guardline number *is* the protected public number (ported in, or forward-all); the handset has a private number only Guardline rings. Trusted contacts get a quick identity check, not a free pass: caller ID can be spoofed. |
+| **Resolves, doesn't guess** | Claims about banks, government, insurers and telcos can't be connected on the caller's word. Guardline checks a case reference with the organisation, or **phones the organisation's official number** after the call and texts the family the answer. |
+| **Evidence, not fake precision** | Four decision states (verified · lower risk, unverified · uncertain · high risk) backed by a visible evidence list, never a "12% risk" number |
+| **Deterministic safety layer** | Rule engine (OTP / transfer / remote-access requests, impersonation, threats, secrecy, prompt injection) + sensitive-category policy that Claude can't override, even if it's talked into asking |
+| **Connects legit callers** | Bridges the call with a whisper: *"Guardline here. Connecting you with Ahmad from Kopi Express."* |
+| **Advisor mode** | The protected person can call in and ask "is this a scam?"; call history needs their PIN |
+| **Family in the loop** | Actionable texts only; `DETAILS`/`STATUS` read-only, `TRUST`/`BLOCK`/`PAUSE` need a 6-digit family PIN; per-family dashboard |
+| **Measured** | 40-scenario simulated-caller evaluation (legit, scam, ambiguous, adversarial) reporting interception, acceptance, policy bypasses and latency |
 
 Workflows: [`docs/workflows.md`](docs/workflows.md) · Architecture: [`docs/architecture.md`](docs/architecture.md) · Video script + judge guide: [`docs/demo-script.md`](docs/demo-script.md) · Requirements review: [`docs/review.md`](docs/review.md)
 
@@ -28,26 +28,29 @@ Workflows: [`docs/workflows.md`](docs/workflows.md) · Architecture: [`docs/arch
 - **Programmable Voice** number → webhook returns `<Connect><ConversationRelay>` TwiML
 - **ConversationRelay** handles speech recognition, ElevenLabs TTS, turn-taking, barge-in, DTMF and language switching over a signed WebSocket
 - The agent streams Claude's tokens back as `text` messages, handles `interrupt` by cancelling generation and truncating history, and ends with `end` + `handoffData`
-- `<Connect action>` routes the handoff: `<Dial>` with a whisper, take-a-message, or hang up
-- **Programmable Messaging** for alerts and guardian commands
+- `<Connect action>` routes the handoff: `<Dial>` with a whisper (loop-guarded), take-a-message, or hang up
+- **Outbound Voice** (REST `Calls` + `<Gather>`) phones an organisation's official number to verify a claim
+- `ForwardedFrom` (when the carrier sends it) maps forward-all setups to the right family; `StirVerstat` (STIR/SHAKEN) is shown as evidence when present
+- **Programmable Messaging** for verification results, alerts and guardian commands
 - **Request validation** (X-Twilio-Signature) on every webhook and on the WebSocket handshake
 
 ## Repo layout
 
 ```
 app/                 TypeScript Lambdas (esbuild-bundled)
-  src/handlers/      voice, relayAction, smsIncoming, dashboard, wsConnect, wsMessage, wsDisconnect
-  src/agent/         prompts, tools, risk engine, turn runner (session.ts), SMS commands
-  src/lib/           DynamoDB, Twilio (signatures/SMS), TwiML, LLM client, relay sender
-  test/              node:test unit tests (signatures cross-checked against the Twilio SDK)
-  scripts/seed.ts    seeds the demo family + verified-agent registry
+  src/handlers/      voice, relayAction, verifyCall, smsIncoming, dashboard, wsConnect, wsMessage, wsDisconnect
+  src/agent/         prompts, tools, risk engine + decision states, turn runner (session.ts), SMS commands
+  src/lib/           DynamoDB, verification, routing (loop guard), Twilio, TwiML, LLM client, relay sender
+  test/              unit + end-to-end tests (signatures cross-checked against the Twilio SDK)
+  eval/              40 simulated-caller scenarios
+  scripts/           seed.ts (family, directory, case register), eval.ts (evaluation harness)
 infra/
   bootstrap/         stage 0 (once): S3 state bucket + GitHub OIDC deploy role
   foundation/        stage 1: DynamoDB table
   app/               stage 2: IAM, Lambdas, API Gateway WebSocket + HTTP APIs
   modules/lambda/
 scripts/             twilio-wire.sh (stage 3), smoke.sh
-.github/workflows/   ci, deploy (multi-stage), destroy (reverse multi-stage), _terraform (reusable)
+.github/workflows/   ci, deploy (multi-stage), destroy (reverse multi-stage), eval, _terraform (reusable)
 config/              seed.example.json (copy to seed.json to customise; phone numbers come from secrets)
 ```
 
@@ -78,9 +81,14 @@ Create environment **`dev`** (and `prod` if you want) under *Settings → Enviro
 | Variable | `TWILIO_PHONE_NUMBER` | `+1…` (the Guardline number) |
 | Secret | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` | Twilio console |
 | Secret | `ANTHROPIC_API_KEY` | unless using Bedrock |
-| Secret | `DASHBOARD_TOKEN` | any long random string (`openssl rand -hex 16`) |
+| Secret | `DASHBOARD_TOKEN` | this family's dashboard token, any long random string (`openssl rand -hex 16`); stored hashed |
 | Secret | `GUARDIAN_PHONES` | comma-separated E.164 numbers that get alerts |
-| Secret | `MEMBER_PHONE` | the protected person's phone. **Leave empty for the judge demo** so "connect" is simulated instead of ringing a real person |
+| Secret | `GUARDIAN_PIN` | 6-digit family PIN for `TRUST`/`BLOCK`/`REMOVE`/`PAUSE`/`RESUME` |
+| Secret | `MEMBER_PIN` | PIN the member says before advisor mode reads out call history |
+| Secret | `MEMBER_PHONE` | the member's **private** ring-through number (only Guardline dials it). **Leave empty for the judge demo** so "connect" is simulated |
+| Secret | `MEMBER_CALLER_IDS` | optional: numbers the member calls from (recognised for advisor mode), comma-separated |
+| Secret | `MEMBER_PUBLIC_NUMBERS` | optional: old public numbers that forward all calls to Guardline |
+| Secret | `HARBOUR_BANK_VERIFY_PHONE` | optional: a teammate's phone acting as the fictional bank's official line, so the verification callback really rings. Empty = simulated desk |
 
 Optional variables: `LLM_PROVIDER`, `LLM_MODEL` (default `claude-haiku-5-5`), `DEMO_MODE`, `ALERT_LEVEL`, `SUPPORTED_LANGUAGES` (e.g. `en-US,zh-CN`), `TTS_PROVIDER`, `TTS_VOICE`, `TURN_DETECTION`, `ENABLE_LOOKUP`, `DYNAMODB_BILLING_MODE`, `TF_VERSION`, `PROJECT`.
 
@@ -91,6 +99,9 @@ Push to `main`, or run **Actions → deploy**:
 build ─▶ foundation ─▶ secrets ─▶ app ─┬─▶ twilio ─┐
                                        └─▶ seed ───┴─▶ smoke
 ```
+
+### Evaluate
+**Actions → eval** (or `cd app && ANTHROPIC_API_KEY=... npm run eval`) runs the 40 simulated-caller scenarios and uploads `report.md`.
 `stages` lets you run a single stage (e.g. just `app` after a code change, or just `seed`); `plan_only` runs Terraform plans without applying.
 
 ### 5. Destroy
@@ -106,10 +117,11 @@ The Twilio number is never released, and the bootstrap stage is never destroyed 
 cd app
 npm ci
 npm run typecheck && npm test && npm run build
+npm run eval -- --dry-run      # harness plumbing check, no API calls
 ```
 
 ## Cost
-Idle cost is close to zero: Lambda and DynamoDB (provisioned 10/10) sit inside the AWS always-free tier, and SSM standard parameters are free. API Gateway costs fractions of a cent at demo volume (covered by new-account credits). Twilio charges for the number, ConversationRelay minutes and SMS, and Claude usage is pay-per-token. A fast Haiku-class model keeps both latency and cost down.
+Idle cost is close to zero: Lambda and DynamoDB (provisioned 10/10) fit inside the AWS always-free *allowances* (free up to monthly limits, not unlimited), and SSM standard parameters are free. API Gateway costs fractions of a cent at demo volume (covered by new-account credits). Per-call cost is dominated by telecoms and AI, not hosting: ConversationRelay is US$0.07/min plus voice minutes, outbound verification calls and SMS, plus Claude tokens.
 
 ## License
 [MIT](LICENSE)

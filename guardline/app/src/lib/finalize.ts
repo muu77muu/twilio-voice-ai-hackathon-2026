@@ -1,7 +1,7 @@
 import * as db from "./db.js";
-import { config } from "./config.js";
 import { guardianAlertText, memberText, notifyGuardians, shouldAlertGuardians, smsTo } from "./notify.js";
 import { isWithheld } from "./phone.js";
+import { startVerification } from "./verification.js";
 import type { CallRecord, CallRef, Outcome } from "../types.js";
 
 export function toCallRef(c: CallRecord): CallRef {
@@ -10,15 +10,22 @@ export function toCallRef(c: CallRecord): CallRef {
     createdAt: c.createdAt,
     from: c.from,
     outcome: c.outcome,
-    score: c.risk.score,
-    band: c.risk.band,
+    decision: c.decision,
     claimedIdentity: c.claimedIdentity,
     purpose: c.purpose,
     message: c.message,
     summary: c.summary,
-    flags: c.risk.flags,
+    evidence: c.evidence,
     mode: c.mode,
-    verifiedAgent: c.verifiedAgent,
+    organisation: c.organisation,
+    verification: c.verification && {
+      status: c.verification.status,
+      orgName: c.verification.orgName,
+      method: c.verification.method,
+      simulated: c.verification.simulated,
+      detail: c.verification.detail,
+      reference: c.verification.reference,
+    },
   };
 }
 
@@ -35,19 +42,27 @@ export async function finalizeCall(callId: string, override?: Outcome): Promise<
 
   if (override) call.outcome = override;
   if (call.outcome === "screening") call.outcome = call.mode === "advisor" ? "advisor" : "abandoned";
-  // A caller who hangs up mid-screening while looking risky is still worth flagging.
-  if (call.outcome === "abandoned" && call.risk.band === "high") call.outcome = "blocked";
+  // A caller who hangs up mid-screening while looking high risk is still worth flagging.
+  if (call.outcome === "abandoned" && call.decision === "high_risk") call.outcome = "blocked";
+  // A pending verification outlives the call.
+  if (call.outcome === "abandoned" && call.verification && ["pending", "handed_to_member"].includes(call.verification.status)) {
+    call.outcome = "verifying";
+  }
 
   await db.updateCall(callId, { outcome: call.outcome, status: "ended" });
   await db.putCallRef(call.memberId, toCallRef(call));
 
-  if (call.outcome === "blocked" && call.risk.score >= config.thresholdHigh && !isWithheld(call.from)) {
-    await db.addCommunityReport(call.from, call.risk.score);
+  // Community intelligence counts distinct families, and only clear high-risk blocks.
+  if (call.outcome === "blocked" && call.decision === "high_risk" && !isWithheld(call.from)) {
+    await db.addCommunityReport(call.from, member.memberId, call.risk.score);
   }
 
   const sends: Promise<void>[] = [];
   if (shouldAlertGuardians(call)) sends.push(notifyGuardians(member, guardianAlertText(call, member)));
   const mt = memberText(call, member);
-  if (mt) sends.push(smsTo(member, member.phone, mt));
+  const memberPhone = member.phone || member.callerIds[0];
+  if (mt && memberPhone) sends.push(smsTo(member, memberPhone, mt));
   await Promise.allSettled(sends);
+
+  if (call.outcome === "verifying") await startVerification(call, member);
 }

@@ -11,6 +11,7 @@ const handlers = [
   "wsDisconnect",
   "wsMessage",
   "dashboard",
+  "verifyCall",
 ];
 
 rmSync("dist", { recursive: true, force: true });

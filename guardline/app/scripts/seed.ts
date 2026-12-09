@@ -1,52 +1,85 @@
 /**
- * Seeds a family (member + guardians), starter contacts and the verified AI agent registry.
+ * Seeds a family, starter contacts, the trusted organisation directory and the synthetic
+ * case register used by the demo's simulated verification desk.
  * Run by the "seed" stage of the deploy pipeline, or locally:
- *   TABLE_NAME=guardline-dev SHIELD_NUMBER=+1... MEMBER_PHONE=+65... GUARDIAN_PHONES=+65...,+65... npm run seed -- ../config/seed.example.json
- * Phone numbers come from env (GitHub secrets) so they never live in the repo.
+ *   TABLE_NAME=guardline-dev SHIELD_NUMBER=+1... GUARDIAN_PHONES=+65...,+65... \
+ *   DASHBOARD_TOKEN=... GUARDIAN_PIN=123456 MEMBER_PIN=2468 npm run seed -- ../config/seed.example.json
+ * Phone numbers, PINs and tokens come from env (GitHub secrets) so they never live in the repo.
  */
 import { readFileSync } from "node:fs";
 import * as db from "../src/lib/db.js";
-import { hashCode, orgSlug } from "../src/agent/session.js";
 import { normalizePhone } from "../src/lib/phone.js";
-import type { Member } from "../src/types.js";
+import { sha256Hex } from "../src/lib/hash.js";
+import type { Member, Organisation } from "../src/types.js";
 
 interface SeedFile {
-  member: Omit<Member, "phone" | "shieldNumber" | "guardians"> & { guardianNames?: string[] };
+  member: Pick<Member, "memberId" | "name" | "firstName" | "pronoun" | "language" | "protectionEnabled" | "country"> & {
+    guardianNames?: string[];
+  };
   contacts?: { phone: string; list: "allow" | "block"; label?: string }[];
-  verifiedAgents?: { organisation: string; code: string }[];
+  organisations?: (Omit<Organisation, "slug" | "officialNumber"> & { officialNumber?: string; officialNumberEnv?: string })[];
+  cases?: { organisation: string; reference: string; purpose: string }[];
 }
 
 const path = process.argv[2] ?? "../config/seed.example.json";
 const seed = JSON.parse(readFileSync(path, "utf-8")) as SeedFile;
+const cc = seed.member.country;
+const list = (v?: string) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean).map((p) => normalizePhone(p, cc));
 
 const shieldNumber = normalizePhone(required("SHIELD_NUMBER"));
-const memberPhone = process.env.MEMBER_PHONE ? normalizePhone(process.env.MEMBER_PHONE, seed.member.country) : "";
-const guardianPhones = (process.env.GUARDIAN_PHONES ?? "")
-  .split(",")
-  .map((s) => s.trim())
-  .filter(Boolean)
-  .map((p) => normalizePhone(p, seed.member.country));
+// PRIVATE ring-through number (handset line only Guardline dials). Empty = demo connect is simulated.
+const memberPhone = process.env.MEMBER_PHONE ? normalizePhone(process.env.MEMBER_PHONE, cc) : "";
+// Numbers the member calls from (recognised for advisor mode). Defaults to the private number.
+const callerIds = list(process.env.MEMBER_CALLER_IDS);
+if (memberPhone && !callerIds.includes(memberPhone)) callerIds.push(memberPhone);
+const forwardedNumbers = list(process.env.MEMBER_PUBLIC_NUMBERS);
+const guardianPhones = list(process.env.GUARDIAN_PHONES);
+
+if (forwardedNumbers.includes(memberPhone) || memberPhone === shieldNumber) {
+  console.error("MEMBER_PHONE must be the PRIVATE ring-through number, not a number that forwards to Guardline (loop).");
+  process.exit(1);
+}
 
 const { guardianNames = [], ...rest } = seed.member;
+const hash = (v?: string) => (v ? sha256Hex(v) : undefined);
 const member: Member = {
   ...rest,
   phone: memberPhone,
+  callerIds,
   shieldNumber,
+  forwardedNumbers,
   guardians: guardianPhones.map((phone, i) => ({ name: guardianNames[i] ?? `Guardian ${i + 1}`, phone })),
+  dashboardTokenHash: hash(process.env.DASHBOARD_TOKEN),
+  guardianPinHash: hash(process.env.GUARDIAN_PIN?.replace(/\D/g, "")),
+  memberPinHash: hash(process.env.MEMBER_PIN?.replace(/\D/g, "")),
 };
+for (const [k, v] of Object.entries({ DASHBOARD_TOKEN: member.dashboardTokenHash, GUARDIAN_PIN: member.guardianPinHash, MEMBER_PIN: member.memberPinHash })) {
+  if (!v) console.warn(`warning: ${k} not set, so that feature stays locked`);
+}
+if (process.env.GUARDIAN_PIN && !/^\d{6}$/.test(process.env.GUARDIAN_PIN)) console.warn("warning: GUARDIAN_PIN should be exactly 6 digits");
 
 await db.putMember(member);
-console.log(`member ${member.memberId} -> line ${shieldNumber}, ${member.guardians.length} guardian(s), member phone ${memberPhone ? "set" : "NOT set (demo connect mode)"}`);
+console.log(
+  `member ${member.memberId} -> line ${shieldNumber}; ${member.guardians.length} guardian(s); ` +
+    `ring-through ${memberPhone ? "set" : "NOT set (demo connect simulated)"}; ${forwardedNumbers.length} forwarded public number(s)`,
+);
 
 for (const c of seed.contacts ?? []) {
-  await db.putContact(member.memberId, { ...c, phone: normalizePhone(c.phone, member.country) });
+  await db.putContact(member.memberId, { ...c, phone: normalizePhone(c.phone, cc) });
 }
 console.log(`${seed.contacts?.length ?? 0} contact(s)`);
 
-for (const a of seed.verifiedAgents ?? []) {
-  await db.putVerifiedAgent(orgSlug(a.organisation), a.organisation, hashCode(a.code));
+for (const o of seed.organisations ?? []) {
+  const { officialNumberEnv, officialNumber, ...org } = o;
+  const number = (officialNumberEnv && process.env[officialNumberEnv]) || officialNumber || "";
+  await db.putOrganisation({ ...org, slug: db.slugify(o.name), officialNumber: number ? (number.startsWith("sim:") ? number : normalizePhone(number, cc)) : "" });
+  console.log(`org ${o.name}: ${number.startsWith("sim:") ? "simulated desk" : number ? "real official number" : "no number"}`);
 }
-console.log(`${seed.verifiedAgents?.length ?? 0} verified agent(s)`);
+
+for (const c of seed.cases ?? []) {
+  await db.putCaseRecord(db.slugify(c.organisation), c.reference, member.memberId, c.purpose);
+}
+console.log(`${seed.cases?.length ?? 0} case record(s)`);
 
 function required(name: string): string {
   const v = process.env[name];

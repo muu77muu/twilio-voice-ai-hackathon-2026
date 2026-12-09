@@ -62,7 +62,7 @@ jobs:
       - name: Stub bundles for destroy (archive_file needs the folders to exist)
         if: inputs.stage == 'app' && !inputs.with_dist
         run: |
-          for f in voice relayAction smsIncoming dashboard wsConnect wsDisconnect wsMessage; do
+          for f in voice relayAction smsIncoming dashboard wsConnect wsDisconnect wsMessage verifyCall; do
             mkdir -p app/dist/$f && [ -f app/dist/$f/index.mjs ] || echo 'export const handler=async()=>({statusCode:410});' > app/dist/$f/index.mjs
           done
 

@@ -7,43 +7,54 @@ import { isWithheld, normalizePhone, sameCountry } from "../lib/phone.js";
 import { lookupLineType } from "../lib/twilio.js";
 import * as twiml from "../lib/twiml.js";
 import { advisorGreeting, screeningGreeting } from "../agent/prompts.js";
-import { band, priorSignals } from "../agent/risk.js";
+import { band, buildEvidence, decisionState, priorSignals } from "../agent/risk.js";
 import { toCallRef } from "../lib/finalize.js";
 import { guardianAlertText, notifyGuardians } from "../lib/notify.js";
+import { safeToDial } from "../lib/routing.js";
 import type { CallMode, CallRecord, Member, Outcome } from "../types.js";
 
-const HINTS = ["Singpass", "CPF", "DBS", "POSB", "OCBC", "UOB", "IRAS", "polyclinic", "Guardline"];
+const HINTS = ["Singpass", "CPF", "DBS", "POSB", "OCBC", "UOB", "IRAS", "polyclinic", "Guardline", "reference"];
 
-/** POST /twilio/voice — entry point for every call to a Guardline number (workflow M1). */
+/**
+ * POST /twilio/voice: entry point for every call (workflow M1).
+ *
+ * Protected configuration: the Guardline number IS the member's public number (ported in,
+ * or the old public number forwards ALL calls here). The member's handset has a private
+ * number that only Guardline dials, so the member can't accidentally answer an unscreened call.
+ */
 export async function handler(event: APIGatewayProxyEventV2): Promise<APIGatewayProxyStructuredResultV2> {
   const p = await verifiedTwilioParams(event);
   if (!p) return forbidden();
 
   const to = normalizePhone(p.To);
-  const member = await db.getMemberByLine(to);
+  // Forward-all setups: Twilio passes ForwardedFrom when the carrier provides it (not guaranteed),
+  // so fall back to the dialled Guardline number.
+  const forwardedFrom = p.ForwardedFrom ? normalizePhone(p.ForwardedFrom) : "";
+  const member = (forwardedFrom && (await db.getMemberByLine(forwardedFrom, false))) || (await db.getMemberByLine(to));
   if (!member) {
     return xml(twiml.response(twiml.say("This number is not set up yet. Goodbye.") + twiml.hangup()));
   }
   const from = normalizePhone(p.From, member.country);
   const callSid = p.CallSid ?? "";
+  const stirVerstat = p.StirVerstat || undefined;
 
-  // S1: the member calling their own Guardline number gets the advisor.
-  if (from === member.phone) return xml(relayTwiml(await createCall(member, from, to, callSid, "advisor"), member, "advisor"));
+  // S1: the member calling in gets the advisor. (Call history still needs their PIN,
+  // because caller ID alone can be spoofed.)
+  if (member.callerIds.includes(from)) {
+    const callId = await createCall(member, from, to, callSid, "advisor", { stirVerstat });
+    return xml(relayTwiml(callId, member, "advisor"));
+  }
 
-  // Screening paused by a guardian (PAUSE command): ring through.
-  if (!member.protectionEnabled) return xml(directDial(member));
+  // Screening paused by a guardian (PAUSE + PIN): ring through, if that's safe.
+  if (!member.protectionEnabled) return xml(await directDial(member));
 
   const contact = await db.getContact(member.memberId, from);
-  if (contact?.list === "allow") {
-    await logQuickOutcome(member, from, to, callSid, "allowlisted", contact.label);
-    return xml(directDial(member));
-  }
   if (contact?.list === "block") {
     await logQuickOutcome(member, from, to, callSid, "blocked_list", contact.label);
     return xml(twiml.response(twiml.say(`Sorry, ${member.firstName} isn't taking calls from this number. Goodbye.`) + twiml.hangup()));
   }
 
-  // S3: community intelligence + caller ID signals.
+  // S3: community intelligence (distinct families, with expiry).
   const reports = isWithheld(from) ? 0 : await db.getCommunityReports(from);
   if (reports >= config.communityAutoReject) {
     const call = await logQuickOutcome(member, from, to, callSid, "auto_rejected", undefined, reports);
@@ -56,7 +67,14 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
     const s = await getSecrets();
     lineType = await lookupLineType({ accountSid: s.twilioAccountSid, authToken: s.twilioAuthToken }, from);
   }
-  const callId = await createCall(member, from, to, callSid, "screening", { reports, lineType });
+  // Trusted contacts are NOT waved through: caller ID can be spoofed. They get a short
+  // identity check instead of full screening (the agent sees the match as a hint).
+  const callId = await createCall(member, from, to, callSid, "screening", {
+    reports,
+    lineType,
+    stirVerstat,
+    trustedContact: contact?.list === "allow" ? contact.label || "trusted contact" : undefined,
+  });
   return xml(relayTwiml(callId, member, "screening"));
 }
 
@@ -66,19 +84,19 @@ async function createCall(
   to: string,
   callSid: string,
   mode: CallMode,
-  extra: { reports?: number; lineType?: string } = {},
+  extra: { reports?: number; lineType?: string; stirVerstat?: string; trustedContact?: string } = {},
 ): Promise<string> {
   const prior =
     mode === "advisor"
       ? { score: 0, signals: [] as string[] }
       : priorSignals({
           withheld: isWithheld(from),
-          foreign: !sameCountry(from, member.country),
+          foreign: !extra.trustedContact && !sameCountry(from, member.country),
           communityReports: extra.reports ?? 0,
           lineType: extra.lineType,
         });
   const t = { connect: config.thresholdConnect, high: config.thresholdHigh };
-  const call: CallRecord = {
+  const base: CallRecord = {
     callId: randomUUID(),
     callSid,
     memberId: member.memberId,
@@ -92,12 +110,18 @@ async function createCall(
     priorSignals: prior.signals,
     communityReports: extra.reports ?? 0,
     risk: { score: prior.score, band: band(prior.score, t), rulesScore: prior.score, llmScore: null, flags: prior.signals, critical: false },
+    decision: "lower_risk_unverified",
+    evidence: [],
+    trustedContact: extra.trustedContact,
+    stirVerstat: extra.stirVerstat,
     callerTurns: 0,
     language: mode === "advisor" ? member.language : config.language,
   };
-  await db.putCall(call);
-  await db.putCallRef(member.memberId, toCallRef(call)); // shows up live on the dashboard
-  return call.callId;
+  base.decision = decisionState(base, t);
+  base.evidence = buildEvidence(base);
+  await db.putCall(base);
+  await db.putCallRef(member.memberId, toCallRef(base)); // shows up live on the dashboard
+  return base.callId;
 }
 
 async function logQuickOutcome(
@@ -109,6 +133,7 @@ async function logQuickOutcome(
   label?: string,
   reports = 0,
 ): Promise<CallRecord> {
+  const flags = reports ? [`Reported by ${reports} other Guardline families`] : [];
   const call: CallRecord = {
     callId: randomUUID(),
     callSid,
@@ -120,16 +145,14 @@ async function logQuickOutcome(
     outcome,
     createdAt: Date.now(),
     priorScore: 0,
-    priorSignals: [],
+    priorSignals: flags,
     communityReports: reports,
-    risk: {
-      score: outcome === "allowlisted" ? 0 : 100,
-      band: outcome === "allowlisted" ? "low" : "high",
-      rulesScore: 0,
-      llmScore: null,
-      flags: reports ? [`Reported ${reports}x by other Guardline families`] : [],
-      critical: false,
-    },
+    risk: { score: 100, band: "high", rulesScore: 0, llmScore: null, flags, critical: false },
+    decision: "high_risk",
+    evidence:
+      outcome === "blocked_list"
+        ? [{ kind: "against", text: `On the family's blocklist${label ? ` (${label})` : ""}`, source: "trusted_contact" }]
+        : flags.map((text) => ({ kind: "against" as const, text, source: "community" as const })),
     claimedIdentity: label,
     callerTurns: 0,
     finalized: true,
@@ -156,9 +179,12 @@ function relayTwiml(callId: string, member: Member, mode: CallMode): string {
   );
 }
 
-function directDial(member: Member): string {
-  if (config.demoMode && !member.phone) {
-    return twiml.response(twiml.say(`Demo: this caller is trusted and would ring straight through to ${member.firstName}.`) + twiml.hangup());
+async function directDial(member: Member): Promise<string> {
+  if (!member.phone) {
+    return twiml.response(twiml.say(`Screening is paused. Demo mode: this call would ring straight through to ${member.firstName}.`) + twiml.hangup());
+  }
+  if (!(await safeToDial(member, member.phone))) {
+    return twiml.response(twiml.say(`Sorry, ${member.firstName} can't be reached right now. Goodbye.`) + twiml.hangup());
   }
   return twiml.response(twiml.dial({ number: member.phone, callerId: member.shieldNumber, timeout: 25 }));
 }

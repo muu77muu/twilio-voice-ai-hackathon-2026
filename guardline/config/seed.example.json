@@ -13,8 +13,52 @@
     { "phone": "+6560000001", "list": "allow", "label": "Dr Lee, family GP" },
     { "phone": "+6560000666", "list": "block", "label": "Known scam number" }
   ],
-  "verifiedAgents": [
-    { "organisation": "Sunrise Clinic", "code": "482915" },
-    { "organisation": "Harbour Logistics", "code": "730214" }
+  "organisations": [
+    {
+      "name": "Harbour Bank",
+      "aliases": ["Harbour Bank fraud team", "Harbour"],
+      "category": "bank",
+      "officialNumber": "sim:harbour-bank",
+      "officialNumberEnv": "HARBOUR_BANK_VERIFY_PHONE",
+      "officialContactText": "the Harbour Bank hotline printed on the back of her card",
+      "registry": true,
+      "verification": "callback",
+      "notes": "Harbour Bank never asks customers for OTPs, PINs or transfers by phone.",
+      "simulated": true
+    },
+    {
+      "name": "Sunrise Clinic",
+      "aliases": ["Sunrise Medical Clinic"],
+      "category": "healthcare",
+      "officialNumber": "sim:sunrise-clinic",
+      "officialContactText": "the clinic's number on her appointment card",
+      "registry": true,
+      "verification": "member_callback",
+      "simulated": true
+    },
+    {
+      "name": "Kopi Express",
+      "aliases": ["Kopi Express Delivery", "Kopi Express Logistics"],
+      "category": "delivery",
+      "officialNumber": "sim:kopi-express",
+      "officialContactText": "the Kopi Express app or website",
+      "registry": false,
+      "verification": "none",
+      "simulated": true
+    },
+    {
+      "name": "Singapore Police Force",
+      "aliases": ["Police", "SPF", "Police Force"],
+      "category": "government",
+      "officialNumber": "",
+      "officialContactText": "the 1799 ScamShield helpline, or 999 in an emergency",
+      "registry": false,
+      "verification": "member_callback",
+      "notes": "Police officers never ask people to transfer money, share OTPs or install apps over the phone."
+    }
+  ],
+  "cases": [
+    { "organisation": "Harbour Bank", "reference": "HB-4471", "purpose": "replacement debit card ready for collection" },
+    { "organisation": "Sunrise Clinic", "reference": "SC-2210", "purpose": "flu vaccination appointment on Friday" }
   ]
 }

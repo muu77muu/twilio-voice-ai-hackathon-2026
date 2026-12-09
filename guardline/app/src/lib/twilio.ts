@@ -74,3 +74,30 @@ export async function lookupLineType(c: TwilioCreds, phone: string): Promise<str
     return undefined;
   }
 }
+
+/** Places an outbound call via the Twilio REST API. Returns the CallSid, or undefined on failure. */
+export async function createOutboundCall(
+  c: TwilioCreds,
+  opts: { to: string; from: string; url: string; statusCallback: string; timeout?: number },
+): Promise<string | undefined> {
+  const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${c.accountSid}/Calls.json`, {
+    method: "POST",
+    headers: { Authorization: authHeader(c), "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      To: opts.to,
+      From: opts.from,
+      Url: opts.url,
+      Method: "POST",
+      StatusCallback: opts.statusCallback,
+      StatusCallbackMethod: "POST",
+      StatusCallbackEvent: "completed",
+      Timeout: String(opts.timeout ?? 25),
+    }),
+  });
+  if (!res.ok) {
+    console.error("createOutboundCall failed", res.status, await res.text().catch(() => ""));
+    return undefined;
+  }
+  const json = (await res.json()) as { sid?: string };
+  return json.sid;
+}

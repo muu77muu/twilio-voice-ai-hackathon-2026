@@ -8,7 +8,7 @@ import {
   DeleteCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { config } from "./config.js";
-import type { CallRecord, CallRef, Contact, Member, TranscriptEntry } from "../types.js";
+import type { CallRecord, CallRef, Contact, Member, Organisation, TranscriptEntry, Verification } from "../types.js";
 
 /**
  * Single-table design (keeps DynamoDB inside the always-free provisioned capacity).
@@ -23,8 +23,11 @@ import type { CallRecord, CallRef, Contact, Member, TranscriptEntry } from "../t
  *   CALL#<id>               MSG#<ts>#<rand>            TranscriptEntry
  *   CONN#<connectionId>     META                       { callId }
  *   SID#<CallSid>           CALL                       { callId }     (Twilio CallSid -> call)
- *   REPORT#<e164>           COMMUNITY                  { count, lastScore, lastSeen }
- *   AGENT#<orgSlug>         REGISTRY                   { displayName, codeHash }
+ *   REPORT#<e164>           COMMUNITY                  { families:Set<memberId>, lastScore, lastSeen } (expires)
+ *   ORG#<slug>              DIRECTORY                  Organisation (independently sourced official number)
+ *   ORGALIAS#<slug>         DIRECTORY                  { orgSlug }
+ *   CASE#<orgSlug>#<ref>    REGISTRY                   { memberId, purpose }  (simulated org case-reference API)
+ *   VERIFY#<id>             META                       { callId, memberId, verification }
  */
 
 const doc = DynamoDBDocumentClient.from(new DynamoDBClient({}), {
@@ -44,19 +47,25 @@ export async function getMember(memberId: string): Promise<Member | undefined> {
   return get<Member>(`MEMBER#${memberId}`, "PROFILE");
 }
 
-export async function getMemberByLine(shieldNumber: string): Promise<Member | undefined> {
-  const line = await get<{ memberId: string }>(`LINE#${shieldNumber}`, "MEMBER");
+/**
+ * Resolves the family for a number that routes into Guardline: the Guardline number itself,
+ * or a public number that forwards to it. Falls back to DEFAULT_MEMBER_ID (single-family demo)
+ * unless useDefault is false.
+ */
+export async function getMemberByLine(number: string, useDefault = true): Promise<Member | undefined> {
+  if (!number) return undefined;
+  const line = await get<{ memberId: string }>(`LINE#${number}`, "MEMBER");
   if (line) return getMember(line.memberId);
-  if (config.defaultMemberId) return getMember(config.defaultMemberId);
+  if (useDefault && config.defaultMemberId) return getMember(config.defaultMemberId);
   return undefined;
 }
 
 export async function putMember(m: Member): Promise<void> {
   await doc.send(new PutCommand({ TableName: T(), Item: { pk: `MEMBER#${m.memberId}`, sk: "PROFILE", ...m } }));
-  await doc.send(
-    new PutCommand({ TableName: T(), Item: { pk: `LINE#${m.shieldNumber}`, sk: "MEMBER", memberId: m.memberId } }),
-  );
-  await putRole(m.phone, m.memberId, "member");
+  for (const line of [m.shieldNumber, ...m.forwardedNumbers]) {
+    await doc.send(new PutCommand({ TableName: T(), Item: { pk: `LINE#${line}`, sk: "MEMBER", memberId: m.memberId } }));
+  }
+  for (const id of m.callerIds) await putRole(id, m.memberId, "member");
   for (const g of m.guardians) await putRole(g.phone, m.memberId, "guardian");
 }
 
@@ -274,28 +283,78 @@ export async function bindConnection(connectionId: string, callId: string): Prom
 }
 
 // ---------- Community reports ----------
+const REPORT_TTL_DAYS = 90;
+
+/** Number of DISTINCT families that blocked this number as a scam (corroboration, not raw count). */
 export async function getCommunityReports(phone: string): Promise<number> {
-  const r = await get<{ count: number }>(`REPORT#${phone}`, "COMMUNITY");
-  return r?.count ?? 0;
+  const r = await get<{ families?: Set<string> | string[] }>(`REPORT#${phone}`, "COMMUNITY");
+  if (!r?.families) return 0;
+  return r.families instanceof Set ? r.families.size : r.families.length;
 }
 
-export async function addCommunityReport(phone: string, score: number): Promise<void> {
+export async function addCommunityReport(phone: string, memberId: string, score: number): Promise<void> {
   await doc.send(
     new UpdateCommand({
       TableName: T(),
       Key: { pk: `REPORT#${phone}`, sk: "COMMUNITY" },
-      UpdateExpression: "ADD #c :one SET lastScore = :s, lastSeen = :now",
-      ExpressionAttributeNames: { "#c": "count" },
-      ExpressionAttributeValues: { ":one": 1, ":s": score, ":now": Date.now() },
+      // Reports expire unless refreshed, so a recycled or wrongly reported number recovers.
+      UpdateExpression: "ADD families :fam SET lastScore = :s, lastSeen = :now, expiresAt = :exp",
+      ExpressionAttributeValues: {
+        ":fam": new Set([memberId]),
+        ":s": score,
+        ":now": Date.now(),
+        ":exp": Math.floor(Date.now() / 1000) + REPORT_TTL_DAYS * 86400,
+      },
     }),
   );
 }
 
-// ---------- Verified AI agent registry ----------
-export async function getVerifiedAgent(orgSlug: string): Promise<{ displayName: string; codeHash: string } | undefined> {
-  return get(`AGENT#${orgSlug}`, "REGISTRY");
+// ---------- Organisation directory + simulated case registry ----------
+export function slugify(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/\b(the|pte|ltd|limited|inc|bhd|singapore)\b/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
 }
 
-export async function putVerifiedAgent(orgSlug: string, displayName: string, codeHash: string): Promise<void> {
-  await doc.send(new PutCommand({ TableName: T(), Item: { pk: `AGENT#${orgSlug}`, sk: "REGISTRY", displayName, codeHash } }));
+export async function findOrganisation(name: string): Promise<Organisation | undefined> {
+  const slug = slugify(name);
+  if (!slug) return undefined;
+  const direct = await get<Organisation>(`ORG#${slug}`, "DIRECTORY");
+  if (direct) return direct;
+  const alias = await get<{ orgSlug: string }>(`ORGALIAS#${slug}`, "DIRECTORY");
+  return alias ? get<Organisation>(`ORG#${alias.orgSlug}`, "DIRECTORY") : undefined;
+}
+
+export async function putOrganisation(o: Organisation): Promise<void> {
+  await doc.send(new PutCommand({ TableName: T(), Item: { pk: `ORG#${o.slug}`, sk: "DIRECTORY", ...o } }));
+  for (const a of o.aliases) {
+    await doc.send(new PutCommand({ TableName: T(), Item: { pk: `ORGALIAS#${slugify(a)}`, sk: "DIRECTORY", orgSlug: o.slug } }));
+  }
+}
+
+export function normalizeRef(ref: string): string {
+  return ref.toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+export async function getCaseRecord(orgSlug: string, reference: string): Promise<{ memberId: string; purpose: string } | undefined> {
+  return get(`CASE#${orgSlug}#${normalizeRef(reference)}`, "REGISTRY");
+}
+
+export async function putCaseRecord(orgSlug: string, reference: string, memberId: string, purpose: string): Promise<void> {
+  await doc.send(
+    new PutCommand({ TableName: T(), Item: { pk: `CASE#${orgSlug}#${normalizeRef(reference)}`, sk: "REGISTRY", memberId, purpose } }),
+  );
+}
+
+// ---------- Verification tasks ----------
+export async function putVerificationTask(v: Verification, callId: string, memberId: string): Promise<void> {
+  await doc.send(
+    new PutCommand({ TableName: T(), Item: { pk: `VERIFY#${v.id}`, sk: "META", callId, memberId, verification: v, expiresAt: ttl() } }),
+  );
+}
+
+export async function getVerificationTask(id: string): Promise<{ callId: string; memberId: string; verification: Verification } | undefined> {
+  return get(`VERIFY#${id}`, "META", true);
 }

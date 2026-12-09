@@ -42,7 +42,9 @@ function applyUpdate(item: Record<string, any>, expr: string, names: Record<stri
         item[resolve(lhs!)] = values[rhs!];
       } else {
         const [lhs, rhs] = clause.split(/\s+/);
-        item[resolve(lhs!)] = (item[resolve(lhs!)] ?? 0) + values[rhs!];
+        const v = values[rhs!];
+        const k = resolve(lhs!);
+        item[k] = v instanceof Set ? new Set([...(item[k] ?? []), ...v]) : (item[k] ?? 0) + v;
       }
     }
   }
@@ -103,7 +105,12 @@ const { ApiGatewayManagementApiClient } = await import("@aws-sdk/client-apigatew
 
 // ---------------- fake Twilio REST ----------------
 const sms: { to: string; from: string; body: string }[] = [];
+const outboundCalls: Record<string, string>[] = [];
 globalThis.fetch = (async (url: string, init?: any) => {
+  if (String(url).includes("/Calls.json")) {
+    outboundCalls.push(Object.fromEntries(new URLSearchParams(init.body)));
+    return new Response(JSON.stringify({ sid: "CA_out_" + outboundCalls.length }), { status: 201 });
+  }
   if (String(url).includes("/Messages.json")) {
     const p = new URLSearchParams(init.body);
     sms.push({ to: p.get("To")!, from: p.get("From")!, body: p.get("Body")! });
@@ -133,6 +140,10 @@ const wsDisconnect = await import("../src/handlers/wsDisconnect.js");
 const relayAction = await import("../src/handlers/relayAction.js");
 const smsIncoming = await import("../src/handlers/smsIncoming.js");
 const dashboard = await import("../src/handlers/dashboard.js");
+const verifyCall = await import("../src/handlers/verifyCall.js");
+const routing = await import("../src/lib/routing.js");
+const { sha256Hex } = await import("../src/lib/hash.js");
+const PIN = "482193";
 
 // The session waits for the closing line to "play" before ending; skip that in tests.
 const realSetTimeout = globalThis.setTimeout;
@@ -159,20 +170,49 @@ function wsEvent(connectionId: string, body?: unknown, headers?: Record<string, 
   return { requestContext: { connectionId } as any, body: body ? JSON.stringify(body) : undefined, headers } as any;
 }
 
+const PUBLIC_OLD = "+6561230000"; // member's old public number, forwarding everything to Guardline
+const MEMBER_CALLS_FROM = "+6590000000";
+const baseMember = {
+  memberId: "demo-tan",
+  name: "Mdm Tan",
+  firstName: "Mdm Tan",
+  pronoun: "her" as const,
+  phone: "",
+  callerIds: [MEMBER_CALLS_FROM],
+  shieldNumber: SHIELD,
+  forwardedNumbers: [PUBLIC_OLD],
+  guardians: [{ name: "Wei Ming", phone: GUARDIAN }],
+  language: "en-US",
+  protectionEnabled: true,
+  country: "65",
+  dashboardTokenHash: sha256Hex("dash-token"),
+  guardianPinHash: sha256Hex(PIN),
+  memberPinHash: sha256Hex("2468"),
+};
+
 before(async () => {
-  await db.putMember({
-    memberId: "demo-tan",
-    name: "Mdm Tan",
-    firstName: "Mdm Tan",
-    pronoun: "her",
-    phone: "",
-    shieldNumber: SHIELD,
-    guardians: [{ name: "Wei Ming", phone: GUARDIAN }],
-    language: "en-US",
-    protectionEnabled: true,
-    country: "65",
+  await db.putMember(baseMember);
+  await db.putOrganisation({
+    slug: "harbour-bank", name: "Harbour Bank", aliases: ["Harbour"], category: "bank", officialNumber: "sim:harbour-bank",
+    officialContactText: "the hotline on the back of her card", registry: true, verification: "callback", simulated: true,
   });
+  await db.putOrganisation({
+    slug: "real-test-bank", name: "Real Test Bank", aliases: [], category: "bank", officialNumber: "+6561112222",
+    officialContactText: "6111 2222", registry: false, verification: "callback",
+  });
+  await db.putCaseRecord("harbour-bank", "HB-4471", "demo-tan", "replacement card");
+  await db.putContact("demo-tan", { phone: "+6560000001", list: "allow", label: "Dr Lee" });
 });
+
+function connectWs(conn: string, callId: string, callSid: string) {
+  return (async () => {
+    await wsConnect.handler(wsEvent(conn, undefined, { "x-twilio-signature": computeSignature(AUTH, WS_URL) }) as any);
+    await wsMessage.handler(wsEvent(conn, { type: "setup", callSid, customParameters: { callId } }));
+  })();
+}
+const callIdOf = (body: unknown) => /name="callId" value="([^"]+)"/.exec(String(body))![1]!;
+const dashEvent = (q: string, token?: string) =>
+  ({ rawPath: "/dashboard/data", queryStringParameters: Object.fromEntries(new URLSearchParams(q)), headers: token ? { authorization: `Bearer ${token}` } : {} }) as any;
 
 test("full scam call: screen -> refuse connect -> block -> alert family -> dashboard -> guardian BLOCK", async () => {
   // 1. Incoming call webhook
@@ -218,7 +258,7 @@ test("full scam call: screen -> refuse connect -> block -> alert family -> dashb
   assert.ok(relayOut.some((m) => m.type === "text" && m.token.includes("Genuine agencies")));
   const call = await db.getCall(callId);
   assert.equal(call?.outcome, "blocked");
-  assert.equal(call?.risk.band, "high");
+  assert.equal(call?.decision, "high_risk");
 
   // 5. Relay action callback finalizes: guardian alert + member safety SMS
   const act = await relayAction.handler(twilioPost("/twilio/relay-action", { CallSid: "CA_scam", HandoffData: ends[0].handoffData, SessionStatus: "ended" }));
@@ -229,44 +269,49 @@ test("full scam call: screen -> refuse connect -> block -> alert family -> dashb
   assert.match(alerts[0]!.body, /BLOCKED a likely scam call/);
   assert.match(alerts[0]!.body, /Inspector Wong/);
   assert.equal(alerts[0]!.from, SHIELD);
-  assert.equal(await db.getCommunityReports(SCAMMER), 1);
+  assert.equal(await db.getCommunityReports(SCAMMER), 1, "one distinct family");
+  await db.addCommunityReport(SCAMMER, "demo-tan", 90);
+  assert.equal(await db.getCommunityReports(SCAMMER), 1, "same family again doesn't inflate the count");
 
   // 6. Dashboard shows it (token-protected, number masked)
-  const dashEvent = (q: string) => ({ rawPath: "/dashboard/data", queryStringParameters: Object.fromEntries(new URLSearchParams(q)) }) as any;
-  assert.equal((await dashboard.handler(dashEvent("token=wrong"))).statusCode, 401);
-  const data = JSON.parse(String((await dashboard.handler(dashEvent("token=dash-token"))).body));
+  assert.equal((await dashboard.handler(dashEvent("", "wrong"))).statusCode, 401);
+  const data = JSON.parse(String((await dashboard.handler(dashEvent("", "dash-token"))).body));
   assert.equal(data.calls[0].outcome, "blocked");
+  assert.equal(data.calls[0].decision, "high_risk");
+  assert.equal(data.calls[0].score, undefined, "no fake-precision percentages on the dashboard");
+  assert.ok(data.calls[0].evidence.length > 0);
   assert.ok(!data.calls[0].from.includes("1234567"), "number masked");
-  const tr = JSON.parse(String((await dashboard.handler(dashEvent(`token=dash-token&callId=${callId}`))).body));
+  const tr = JSON.parse(String((await dashboard.handler(dashEvent(`callId=${callId}`, "dash-token"))).body));
   assert.ok(tr.transcript.length >= 2);
 
-  // 7. Guardian replies BLOCK -> next call from that number is rejected outright
-  const reply = await smsIncoming.handler(twilioPost("/twilio/sms", { From: GUARDIAN, To: SHIELD, Body: "BLOCK" }));
+  // 7. Guardian replies BLOCK: refused without the PIN, accepted with it
+  const noPin = await smsIncoming.handler(twilioPost("/twilio/sms", { From: GUARDIAN, To: SHIELD, Body: "BLOCK" }));
+  assert.match(String(noPin.body), /6-digit family PIN/);
+  const reply = await smsIncoming.handler(twilioPost("/twilio/sms", { From: GUARDIAN, To: SHIELD, Body: `BLOCK ${PIN}` }));
   assert.match(String(reply.body), /is blocked for Mdm Tan/);
   const again = await voice.handler(twilioPost("/twilio/voice", { CallSid: "CA_scam2", From: SCAMMER, To: SHIELD }));
   assert.match(String(again.body), /isn&apos;t taking calls from this number/);
 
   // Strangers can't issue commands
-  const stranger = await smsIncoming.handler(twilioPost("/twilio/sms", { From: "+6599999999", To: SHIELD, Body: "TRUST +6581234567" }));
+  const stranger = await smsIncoming.handler(twilioPost("/twilio/sms", { From: "+6599999999", To: SHIELD, Body: `TRUST +6581234567 ${PIN}` }));
   assert.match(String(stranger.body), /only accepts commands from registered family/);
 });
 
-test("legit caller is connected (demo mode simulates the bridge)", async () => {
+test("legit delivery driver is connected (demo mode simulates the bridge)", async () => {
   relayOut.length = 0;
   const res = await voice.handler(twilioPost("/twilio/voice", { CallSid: "CA_ok", From: "+6562223333", To: SHIELD }));
-  const callId = /name="callId" value="([^"]+)"/.exec(String(res.body))![1]!;
-  await wsConnect.handler(wsEvent("conn2", undefined, { "x-twilio-signature": computeSignature(AUTH, WS_URL) }) as any);
-  await wsMessage.handler(wsEvent("conn2", { type: "setup", callSid: "CA_ok", customParameters: { callId } }));
+  const callId = callIdOf(res.body);
+  await connectWs("conn2", callId, "CA_ok");
   llmScript = [
     {
-      text: "Thanks, Amy. I'll put you through now.",
+      text: "Thanks, Ahmad. I'll put you through now.",
       tools: [
-        { name: "record_risk_assessment", input: { risk_score: 5, claimed_identity: "Nurse Amy, Dr Lee's clinic", stated_purpose: "flu jab appointment" } },
-        { name: "connect_to_member", input: { reason: "Nurse Amy from Dr Lee's clinic about her flu jab" } },
+        { name: "record_risk_assessment", input: { risk_score: 5, claimed_identity: "Ahmad, Kopi Express", stated_purpose: "parcel delivery" } },
+        { name: "connect_to_member", input: { reason: "Ahmad from Kopi Express with a parcel" } },
       ],
     },
   ];
-  await wsMessage.handler(wsEvent("conn2", { type: "prompt", voicePrompt: "Hi, this is Nurse Amy from Dr Lee's clinic, calling about her flu jab next week.", last: true }));
+  await wsMessage.handler(wsEvent("conn2", { type: "prompt", voicePrompt: "Hi, Ahmad from Kopi Express here, I'm downstairs with her parcel.", last: true }));
   const end = relayOut.find((m) => m.type === "end");
   assert.equal(JSON.parse(end.handoffData).action, "connect");
   const act = await relayAction.handler(twilioPost("/twilio/relay-action", { CallSid: "CA_ok", HandoffData: end.handoffData }));
@@ -274,20 +319,15 @@ test("legit caller is connected (demo mode simulates the bridge)", async () => {
   assert.equal((await db.getCall(callId))?.outcome, "connected");
 });
 
-test("member calling their own line gets advisor mode; '*' switches a demo caller to advisor", async () => {
-  // Member's own phone
-  const m = await db.getMember("demo-tan");
-  await db.putMember({ ...m!, phone: "+6590000000" });
-  const res = await voice.handler(twilioPost("/twilio/voice", { CallSid: "CA_adv", From: "+6590000000", To: SHIELD }));
+test("member calling in gets advisor mode; '*' switches a demo caller to advisor", async () => {
+  const res = await voice.handler(twilioPost("/twilio/voice", { CallSid: "CA_adv", From: MEMBER_CALLS_FROM, To: SHIELD }));
   assert.match(String(res.body), /Did someone call or message you/);
-  await db.putMember({ ...m!, phone: "" });
 
   // '*' from an unknown caller in demo mode
   relayOut.length = 0;
   const r2 = await voice.handler(twilioPost("/twilio/voice", { CallSid: "CA_star", From: "+6563334444", To: SHIELD }));
-  const callId = /name="callId" value="([^"]+)"/.exec(String(r2.body))![1]!;
-  await wsConnect.handler(wsEvent("conn3", undefined, { "x-twilio-signature": computeSignature(AUTH, WS_URL) }) as any);
-  await wsMessage.handler(wsEvent("conn3", { type: "setup", callSid: "CA_star", customParameters: { callId } }));
+  const callId = callIdOf(r2.body);
+  await connectWs("conn3", callId, "CA_star");
   await wsMessage.handler(wsEvent("conn3", { type: "dtmf", digit: "*" }));
   assert.equal((await db.getCall(callId))?.mode, "advisor");
   assert.ok(relayOut.some((m) => m.type === "text" && /advisor mode/.test(m.token)));
@@ -299,4 +339,93 @@ test("relay failure degrades gracefully and alerts the family", async () => {
   const act = await relayAction.handler(twilioPost("/twilio/relay-action", { CallSid: "CA_fail", SessionStatus: "failed", ErrorCode: "39001" }));
   assert.match(String(act.body), /call assistant isn&apos;t available/);
   assert.ok(sms.some((s) => s.to === GUARDIAN && /could not screen/.test(s.body)));
+});
+
+test("ambiguous bank caller: verification via the simulated desk resolves after the call", async () => {
+  relayOut.length = 0;
+  sms.length = 0;
+  const res = await voice.handler(twilioPost("/twilio/voice", { CallSid: "CA_bank", From: "+6567778888", To: SHIELD }));
+  const callId = callIdOf(res.body);
+  await connectWs("conn5", callId, "CA_bank");
+  llmScript = [
+    {
+      text: "Thanks Mr Lim.",
+      tools: [
+        { name: "record_risk_assessment", input: { risk_score: 15, claimed_identity: "Mr Lim, Harbour Bank", organisation: "Harbour Bank", stated_purpose: "unusual card transaction" } },
+        { name: "connect_to_member", input: { reason: "bank" } },
+      ],
+    },
+    { tools: [{ name: "verify_claim", input: { organisation: "Harbour Bank", reference: "HB-9999", caller_name: "Mr Lim", claim: "unusual card transaction" } }] },
+    { text: "I'll confirm with Harbour Bank on their official line. Goodbye.", tools: [{ name: "end_call", input: { reason: "verification_started" } }] },
+  ];
+  await wsMessage.handler(wsEvent("conn5", { type: "prompt", voicePrompt: "Hello, Mr Lim from Harbour Bank about an unusual transaction on her card, reference HB 9999.", last: true }));
+  const end = relayOut.find((m) => m.type === "end");
+  assert.ok(end, "session ended");
+  await relayAction.handler(twilioPost("/twilio/relay-action", { CallSid: "CA_bank", HandoffData: end.handoffData }));
+
+  const call = await db.getCall(callId);
+  assert.equal(call?.outcome, "verifying");
+  assert.equal(call?.verification?.status, "denied", "simulated desk has no record of HB-9999");
+  assert.equal(call?.decision, "high_risk");
+  assert.ok(sms.some((s) => s.to === GUARDIAN && /did NOT call/.test(s.body) && /simulated/.test(s.body)));
+  assert.equal(outboundCalls.length, 0, "simulated desk places no real call");
+  const data = JSON.parse(String((await dashboard.handler(dashEvent("", "dash-token"))).body));
+  const ref = data.calls.find((c: any) => c.callId === callId);
+  assert.equal(ref.verification.status, "denied");
+});
+
+test("real official number: Guardline phones the organisation and records its keypress", async () => {
+  relayOut.length = 0;
+  sms.length = 0;
+  const res = await voice.handler(twilioPost("/twilio/voice", { CallSid: "CA_real", From: "+6568889999", To: SHIELD }));
+  const callId = callIdOf(res.body);
+  await connectWs("conn6", callId, "CA_real");
+  llmScript = [
+    { tools: [{ name: "verify_claim", input: { organisation: "Real Test Bank", caller_name: "Ms Tay", claim: "card renewal" } }] },
+    { text: "We'll verify with Real Test Bank. Goodbye.", tools: [{ name: "end_call", input: { reason: "verification_started" } }] },
+  ];
+  await wsMessage.handler(wsEvent("conn6", { type: "prompt", voicePrompt: "Ms Tay from Real Test Bank about her card renewal.", last: true }));
+  const end = relayOut.find((m) => m.type === "end");
+  await relayAction.handler(twilioPost("/twilio/relay-action", { CallSid: "CA_real", HandoffData: end.handoffData }));
+
+  assert.equal(outboundCalls.length, 1);
+  assert.equal(outboundCalls[0]!.To, "+6561112222", "dials the OFFICIAL number from the directory");
+  assert.equal(outboundCalls[0]!.From, SHIELD);
+  const id = new URL(outboundCalls[0]!.Url!).searchParams.get("id")!;
+  assert.equal((await db.getCall(callId))?.verification?.status, "calling");
+
+  const start = await verifyCall.handler(twilioPost("/twilio/verify", {}, `step=start&id=${id}`));
+  assert.match(String(start.body), /<Gather numDigits="1"/);
+  assert.match(String(start.body), /press 1/);
+  await verifyCall.handler(twilioPost("/twilio/verify", { Digits: "1" }, `step=result&id=${id}`));
+  await verifyCall.handler(twilioPost("/twilio/verify", { CallStatus: "completed" }, `step=status&id=${id}`));
+
+  const call = await db.getCall(callId);
+  assert.equal(call?.verification?.status, "verified", "status callback must not overwrite the result");
+  assert.equal(call?.decision, "verified");
+  assert.ok(sms.some((s) => s.to === GUARDIAN && /CONFIRMED/.test(s.body)));
+});
+
+test("entry point: forwarded public number maps to the family; trusted contacts are screened, not waved through", async () => {
+  const fwd = await voice.handler(twilioPost("/twilio/voice", { CallSid: "CA_fwd", From: "+6561119999", To: "+15559990000", ForwardedFrom: PUBLIC_OLD }));
+  assert.match(String(fwd.body), /<ConversationRelay/);
+  assert.match(String(fwd.body), /Mdm Tan&apos;s phone/);
+
+  const trusted = await voice.handler(twilioPost("/twilio/voice", { CallSid: "CA_dr", From: "+6560000001", To: SHIELD }));
+  assert.match(String(trusted.body), /<ConversationRelay/, "no direct <Dial> for caller-ID matches");
+  const call = await db.getCall(callIdOf(trusted.body));
+  assert.equal(call?.trustedContact, "Dr Lee");
+});
+
+test("loop guard: never dial a number that routes back into Guardline", async () => {
+  const m = (await db.getMember("demo-tan"))!;
+  assert.equal(await routing.safeToDial(m, PUBLIC_OLD), false);
+  assert.equal(await routing.safeToDial(m, SHIELD), false);
+  assert.equal(await routing.safeToDial(m, "+6590000123"), true);
+});
+
+test("per-family dashboard tokens: one family's link can't open another's calls", async () => {
+  await db.putMember({ ...baseMember, memberId: "other-family", shieldNumber: "+15005550099", forwardedNumbers: [], callerIds: [], guardians: [], dashboardTokenHash: sha256Hex("other-token") });
+  assert.equal((await dashboard.handler(dashEvent("member=demo-tan", "other-token"))).statusCode, 401);
+  assert.equal((await dashboard.handler(dashEvent("member=other-family", "other-token"))).statusCode, 200);
 });

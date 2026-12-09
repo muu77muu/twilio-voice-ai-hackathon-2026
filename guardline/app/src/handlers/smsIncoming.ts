@@ -4,7 +4,9 @@ import { config } from "../lib/config.js";
 import { forbidden, verifiedTwilioParams, xml } from "../lib/http.js";
 import { isWithheld, maskPhone, normalizePhone } from "../lib/phone.js";
 import * as twiml from "../lib/twiml.js";
-import { HELP_TEXT, parseCommand } from "../agent/commands.js";
+import { HELP_TEXT, PRIVILEGED, parseCommand } from "../agent/commands.js";
+import { DECISION_LABEL } from "../agent/risk.js";
+import { pinMatches } from "../lib/hash.js";
 import type { CallRef, Member } from "../types.js";
 
 /** POST /twilio/sms — guardian / member SMS commands (workflow M3). */
@@ -27,6 +29,13 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
   const isGuardian = role.role === "guardian";
 
   const cmd = parseCommand(p.Body ?? "", member.country);
+  if (PRIVILEGED.has(cmd.kind)) {
+    if (!isGuardian) return reply("Only family guardians can change protection settings.");
+    const pin = "pin" in cmd ? cmd.pin : undefined;
+    if (!pinMatches(pin, member.guardianPinHash)) {
+      return reply(`That needs your 6-digit family PIN at the end, e.g. "${cmd.kind.toUpperCase()} 123456".`);
+    }
+  }
   const recent = await db.listCallRefs(member.memberId, 5);
   const lastScreened = recent.find((r) => r.mode === "screening" && !isWithheld(r.from));
 
@@ -49,9 +58,10 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
         [
           describe(r),
           r.purpose ? `About: ${r.purpose}` : "",
-          r.flags.length ? `Flags: ${r.flags.join("; ")}` : "No red flags.",
+          `Assessment: ${DECISION_LABEL[r.decision]}`,
+          ...r.evidence.slice(0, 5).map((e) => `${e.kind === "for" ? "+" : e.kind === "against" ? "-" : "·"} ${e.text}`),
+          r.verification ? `Verification with ${r.verification.orgName}: ${r.verification.status}` : "",
           r.message ? `Message: ${r.message}` : "",
-          r.verifiedAgent ? `Verified AI agent: ${r.verifiedAgent}` : "",
           `Number: ${r.from}`,
         ]
           .filter(Boolean)
@@ -61,26 +71,23 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
 
     case "trust":
     case "block": {
-      if (!isGuardian) return reply("Only family guardians can change the trusted/blocked lists.");
       const target = cmd.phone ?? lastScreened?.from;
       if (!target) return reply(`No number to ${cmd.kind}. Send ${cmd.kind.toUpperCase()} followed by a number.`);
       const label = cmd.phone ? undefined : lastScreened?.claimedIdentity;
       await db.putContact(member.memberId, { phone: target, list: cmd.kind === "trust" ? "allow" : "block", label });
       return reply(
         cmd.kind === "trust"
-          ? `OK. ${target}${label ? ` (${label})` : ""} will ring straight through to ${member.firstName}.`
+          ? `OK. ${target}${label ? ` (${label})` : ""} is now a trusted contact: they get a quick identity check instead of full screening.`
           : `OK. ${target}${label ? ` (${label})` : ""} is blocked for ${member.firstName}.`,
       );
     }
 
     case "remove":
-      if (!isGuardian) return reply("Only family guardians can change the lists.");
       await db.deleteContact(member.memberId, cmd.phone);
       return reply(`OK. ${cmd.phone} removed from ${member.firstName}'s lists.`);
 
     case "pause":
     case "resume":
-      if (!isGuardian) return reply("Only family guardians can pause screening.");
       await db.setProtection(member.memberId, cmd.kind === "resume");
       return reply(
         cmd.kind === "resume"
@@ -101,5 +108,5 @@ function describe(r: CallRef): string {
     hour: "numeric",
     minute: "2-digit",
   });
-  return `${when} ${maskPhone(r.from)} ${r.claimedIdentity ?? ""} - ${r.outcome} (${r.band} ${r.score})`.replace(/\s+/g, " ");
+  return `${when} ${maskPhone(r.from)} ${r.claimedIdentity ?? ""} - ${r.outcome} (${DECISION_LABEL[r.decision]})`.replace(/\s+/g, " ");
 }

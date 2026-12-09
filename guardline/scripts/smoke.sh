@@ -10,13 +10,17 @@ check() { # name expected actual
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -d 'From=%2B10000000000' "$VOICE_URL")
 check "voice webhook rejects unsigned request" 403 "$code"
 
-code=$(curl -s -o /dev/null -w '%{http_code}' "$DASHBOARD_URL?token=wrong")
-check "dashboard rejects bad token" 401 "$code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer wrong" "$DASHBOARD_URL/data")
+check "dashboard data rejects bad token" 401 "$code"
+
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "${VOICE_URL%/voice}/verify?step=start&id=x")
+check "verify webhook rejects unsigned request" 403 "$code"
+
+code=$(curl -s -o /dev/null -w '%{http_code}' "$DASHBOARD_URL")
+check "dashboard serves page" 200 "$code"
 
 if [ -n "${DASHBOARD_TOKEN:-}" ]; then
-  code=$(curl -s -o /dev/null -w '%{http_code}' "$DASHBOARD_URL?token=$DASHBOARD_TOKEN")
-  check "dashboard serves page" 200 "$code"
-  body=$(curl -s "$DASHBOARD_URL/data?token=$DASHBOARD_TOKEN")
+  body=$(curl -s -H "Authorization: Bearer $DASHBOARD_TOKEN" "$DASHBOARD_URL/data")
   echo "$body" | jq -e '.calls | type == "array"' >/dev/null && echo "ok   dashboard data JSON"
   echo "$body" | jq -e '.member != null' >/dev/null && echo "ok   demo member seeded" || echo "warn demo member not found (check DEFAULT_MEMBER_ID / seed)"
 fi

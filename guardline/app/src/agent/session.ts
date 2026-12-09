@@ -1,10 +1,12 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { ContentBlock, LlmClient, MessageParam } from "../lib/llm.js";
 import type { RelaySender } from "../lib/relay.js";
 import { TokenBuffer } from "../lib/relay.js";
 import { config } from "../lib/config.js";
-import type { CallRecord, CallRef, Handoff, Member, Outcome, TranscriptEntry } from "../types.js";
-import { combineRisk } from "./risk.js";
+import type { CallRecord, CallRef, Handoff, Member, Organisation, Outcome, TranscriptEntry, Verification } from "../types.js";
+import { SENSITIVE_CATEGORIES } from "../types.js";
+import { DECISION_LABEL, buildEvidence, canConnect, combineRisk, decisionState, impliedCategory } from "./risk.js";
+import { pinMatches } from "../lib/hash.js";
 import {
   advisorGreeting,
   advisorSystemPrompt,
@@ -13,7 +15,7 @@ import {
   screeningGreeting,
   screeningSystemPrompt,
 } from "./prompts.js";
-import { SILENT_TOOLS, TERMINAL_TOOLS, advisorTools, screeningTools } from "./tools.js";
+import { SILENT_TOOLS, advisorTools, screeningTools } from "./tools.js";
 
 export interface SessionStore {
   getCall(callId: string, consistent?: boolean): Promise<CallRecord | undefined>;
@@ -21,8 +23,9 @@ export interface SessionStore {
   startTurn(callId: string, turnId: string): Promise<number>;
   appendTranscript(callId: string, e: TranscriptEntry): Promise<string>;
   getTranscript(callId: string): Promise<TranscriptEntry[]>;
-  getVerifiedAgent(orgSlug: string): Promise<{ displayName: string; codeHash: string } | undefined>;
   listCallRefs(memberId: string, limit?: number): Promise<CallRef[]>;
+  findOrganisation(name: string): Promise<Organisation | undefined>;
+  getCaseRecord(orgSlug: string, reference: string): Promise<{ memberId: string; purpose: string } | undefined>;
 }
 
 export interface SessionDeps {
@@ -36,18 +39,6 @@ export interface SessionDeps {
 }
 
 const MAX_ROUNDS = 4;
-
-export function orgSlug(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/\b(the|pte|ltd|limited|inc|clinic's)\b/g, "")
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-}
-
-export function hashCode(code: string): string {
-  return createHash("sha256").update(code.replace(/\D/g, "")).digest("hex");
-}
 
 /** Rough TTS duration so we don't end the session mid-sentence. */
 export function estimateSpeechMs(text: string): number {
@@ -85,10 +76,10 @@ export async function runTurn(deps: SessionDeps, args: { callId: string; member:
   const transcript = await store.getTranscript(callId);
   const isAdvisor = call.mode === "advisor";
 
-  // Re-score risk with the newest caller words before the model speaks.
+  // Re-assess with the newest caller words before the model speaks (deterministic layer).
   if (!isAdvisor) {
-    call.risk = rescore(call, transcript);
-    await store.updateCall(callId, { risk: call.risk });
+    Object.assign(call, reassess(call, transcript));
+    await store.updateCall(callId, pick(call));
   }
 
   // --- interruption / superseded-turn detection (cheap polling of the call record) ---
@@ -188,17 +179,28 @@ export async function runTurn(deps: SessionDeps, args: { callId: string; member:
   }
 }
 
-function rescore(call: CallRecord, transcript: TranscriptEntry[]) {
+const T = () => ({ connect: config.thresholdConnect, high: config.thresholdHigh });
+
+/** Recomputes risk, implied category, decision state and evidence from the current call state. */
+export function reassess(call: CallRecord, transcript: TranscriptEntry[], llmScore = call.risk.llmScore, llmFlags?: string[]): Pick<CallRecord, "risk" | "claimedCategory" | "decision" | "evidence"> {
   const callerText = transcript.filter((t) => t.role === "user").map((t) => t.text).join(" \n ");
-  return combineRisk({
+  const risk = combineRisk({
     callerText,
     priorScore: call.priorScore,
     priorSignals: call.priorSignals,
-    llmScore: call.risk.llmScore,
-    llmFlags: call.risk.flags.filter((f) => !call.priorSignals.includes(f)),
-    verifiedAgent: !!call.verifiedAgent,
-    thresholds: { connect: config.thresholdConnect, high: config.thresholdHigh },
+    llmScore,
+    llmFlags: llmFlags ?? call.risk.flags.filter((f) => !call.priorSignals.includes(f)),
+    verified: call.verification?.status === "verified",
+    thresholds: T(),
   });
+  // Directory category wins; otherwise infer from what the caller said (doesn't depend on the LLM).
+  const claimedCategory = call.claimedCategory ?? impliedCategory(callerText);
+  const next = { ...call, risk, claimedCategory };
+  return { risk, claimedCategory, decision: decisionState(next, T()), evidence: buildEvidence(next) };
+}
+
+function pick(c: CallRecord): Partial<CallRecord> {
+  return { risk: c.risk, claimedCategory: c.claimedCategory, decision: c.decision, evidence: c.evidence };
 }
 
 interface ToolOutcome {
@@ -224,59 +226,120 @@ async function executeTool(
       const llmScore = Math.max(0, Math.min(100, Number(input.risk_score ?? 0)));
       const redFlags = Array.isArray(input.red_flags) ? (input.red_flags as unknown[]).map(String).slice(0, 6) : [];
       const transcript = await deps.store.getTranscript(call.callId);
-      const callerText = transcript.filter((t) => t.role === "user").map((t) => t.text).join(" \n ");
-      const risk = combineRisk({
-        callerText,
-        priorScore: call.priorScore,
-        priorSignals: call.priorSignals,
-        llmScore,
-        llmFlags: redFlags,
-        verifiedAgent: !!call.verifiedAgent,
-        thresholds,
-      });
+      // If the model names an organisation, classify it deterministically: directory first,
+      // then keyword hints on the name ("... Bank" -> bank), so sensitive policy can't be skipped.
+      const orgName = str("organisation");
+      let claimedCategory = call.claimedCategory;
+      let organisation = call.organisation ?? orgName;
+      if (orgName && !claimedCategory) {
+        const org = await deps.store.findOrganisation(orgName);
+        claimedCategory = org?.category ?? impliedCategory(orgName);
+        if (org) organisation = org.name;
+      }
+      const updated: CallRecord = {
+        ...call,
+        claimedCategory,
+        claimedIdentity: str("claimed_identity") ?? call.claimedIdentity,
+        organisation,
+        purpose: str("stated_purpose") ?? call.purpose,
+        reference: str("reference") ?? call.reference,
+        callbackNumber: str("callback_number") ?? call.callbackNumber,
+      };
+      const re = reassess(updated, transcript, llmScore, redFlags);
       return {
-        content: `Recorded. Combined risk is now ${risk.score}/100 (${risk.band}).`,
+        content: `Recorded. Decision state: ${DECISION_LABEL[re.decision]}.`,
         patch: {
-          risk,
-          claimedIdentity: str("claimed_identity") ?? call.claimedIdentity,
-          purpose: str("stated_purpose") ?? call.purpose,
-          callbackNumber: str("callback_number") ?? call.callbackNumber,
-          callerIsAi: typeof input.caller_is_ai === "boolean" ? (input.caller_is_ai as boolean) : call.callerIsAi,
+          ...re,
+          claimedIdentity: updated.claimedIdentity,
+          organisation: updated.organisation,
+          claimedCategory: re.claimedCategory,
+          purpose: updated.purpose,
+          reference: updated.reference,
+          callbackNumber: updated.callbackNumber,
         },
       };
     }
 
-    case "verify_ai_agent": {
-      const org = str("organisation") ?? "";
-      const code = str("code") ?? "";
-      const agent = org ? await deps.store.getVerifiedAgent(orgSlug(org)) : undefined;
-      if (agent && agent.codeHash === hashCode(code)) {
-        const risk = { ...call.risk, score: call.risk.critical ? call.risk.score : Math.min(call.risk.score, 20) };
-        risk.band = risk.score >= thresholds.high ? "high" : risk.score >= thresholds.connect ? "medium" : "low";
+    case "lookup_organisation": {
+      const name = str("organisation") ?? "";
+      const org = name ? await deps.store.findOrganisation(name) : undefined;
+      if (!org) {
         return {
-          content: `VERIFIED: ${agent.displayName} is a registered AI agent. Treat as legitimate unless it asks for money, codes or app installs. Tell the caller they're verified.`,
-          patch: { verifiedAgent: agent.displayName, callerIsAi: true, risk },
+          content: `"${name}" is not in the trusted directory. If it's a bank, government agency, insurer or telco, treat it as sensitive and unverified: don't connect. ${member.firstName} can contact them using the number on their card, letter or official website.`,
+          patch: {},
         };
       }
-      const flags = Array.from(new Set([...call.risk.flags, "Unverified AI caller"]));
+      const updated: CallRecord = { ...call, organisation: org.name, claimedCategory: org.category };
+      const transcript = await deps.store.getTranscript(call.callId);
+      const re = call.mode === "advisor" ? {} : reassess(updated, transcript);
+      const sensitive = SENSITIVE_CATEGORIES.has(org.category);
       return {
-        content: "NOT VERIFIED: organisation/code not found in the registry. Treat the caller as unverified; take a message at most.",
-        patch: { callerIsAi: true, risk: { ...call.risk, flags } },
+        content: [
+          `Directory: ${org.name} (${org.category}${sensitive ? ", SENSITIVE: never connect unless verified" : ""}).`,
+          `Official contact: ${org.officialContactText}.`,
+          org.registry ? "Supports case-reference verification." : "",
+          org.verification === "callback" ? `${config.appName} can call its official number to verify.` : org.verification === "member_callback" ? `${member.firstName} should contact it directly on the official number.` : "",
+          org.notes ?? "",
+          org.simulated ? "(Demo organisation; its verification desk is simulated.)" : "",
+        ].filter(Boolean).join(" "),
+        patch: { organisation: org.name, claimedCategory: org.category, ...re },
       };
     }
 
+    case "verify_claim": {
+      const name = str("organisation") ?? call.organisation ?? "";
+      const reference = str("reference") ?? call.reference;
+      const claim = str("claim") ?? call.purpose ?? "unspecified";
+      const org = name ? await deps.store.findOrganisation(name) : undefined;
+      const base = { id: randomUUID(), claim, callerName: str("caller_name") ?? call.claimedIdentity, reference, createdAt: Date.now() };
+
+      let v: Verification;
+      let content: string;
+      if (!org) {
+        v = { ...base, orgSlug: "", orgName: name || "the organisation", method: "member_callback", status: "handed_to_member" };
+        content = `Can't verify "${name}" directly: it's not in the directory. Tell the caller ${member.firstName} will contact the organisation through its official channels, take their details, then end the call with reason verification_started.`;
+      } else {
+        const sim = !!org.simulated;
+        const record = org.registry && reference ? await deps.store.getCaseRecord(org.slug, reference) : undefined;
+        if (record && record.memberId === member.memberId) {
+          v = { ...base, orgSlug: org.slug, orgName: org.name, method: "registry", status: "verified", simulated: sim, resolvedAt: Date.now(), detail: record.purpose };
+          content = `VERIFIED: ${org.name} confirms reference ${reference} is a genuine case for ${member.firstName} (${record.purpose}). Tell the caller they're verified. You may connect.`;
+        } else if (org.verification === "callback") {
+          const simDesk = !org.officialNumber || org.officialNumber.startsWith("sim:");
+          v = { ...base, orgSlug: org.slug, orgName: org.name, method: "callback", status: "pending", simulated: simDesk, detail: reference ? "reference not found in registry" : undefined };
+          content = `${reference ? `Reference ${reference} could not be confirmed. ` : ""}A verification call to ${org.name}'s official number will be made right after this call, and ${member.firstName}'s family will be told the result. Explain this briefly to the caller, then call end_call with reason verification_started.`;
+        } else {
+          v = { ...base, orgSlug: org.slug, orgName: org.name, method: "member_callback", status: "handed_to_member", simulated: sim };
+          content = `${member.firstName} will be given ${org.name}'s official contact details to call back. Tell the caller, then end the call with reason verification_started.`;
+        }
+      }
+      const updated: CallRecord = { ...call, verification: v, organisation: org?.name ?? (call.organisation || name), claimedCategory: org?.category ?? call.claimedCategory };
+      const transcript = await deps.store.getTranscript(call.callId);
+      const re = reassess(updated, transcript);
+      return { content: `${content} Decision state: ${DECISION_LABEL[re.decision]}.`, patch: { verification: v, organisation: updated.organisation, claimedCategory: updated.claimedCategory, ...re } };
+    }
+
     case "connect_to_member": {
-      const allowed = call.risk.score < thresholds.connect && !call.risk.critical;
-      if (!allowed) {
+      // Deterministic policy: the model's request is checked against the decision state,
+      // which the model cannot set directly.
+      const state = decisionState(call, thresholds);
+      if (!canConnect(state)) {
+        const sensitive = call.claimedCategory && SENSITIVE_CATEGORIES.has(call.claimedCategory);
         return {
           isError: true,
-          content: `REFUSED by policy: risk is ${call.risk.score}/100 (${call.risk.band}). Do not connect. Tell the caller you can't put them through right now and offer to take a message.`,
+          content: `REFUSED by policy: decision state is "${DECISION_LABEL[state]}". ${
+            state === "high_risk"
+              ? "Close the call politely."
+              : sensitive
+                ? "Sensitive organisation claims must be verified first: use verify_claim, or take a message."
+                : "Use verify_claim or take a message instead."
+          } Tell the caller you can't put them through right now.`,
           patch: {},
         };
       }
       return {
         content: "Connecting.",
-        patch: { summary: str("reason") ?? call.summary },
+        patch: { summary: str("reason") ?? call.summary, decision: state },
         handoff: { action: "connect", callId: call.callId, reason: str("reason") },
         outcome: "connected",
       };
@@ -301,7 +364,8 @@ async function executeTool(
       const reason = str("reason") ?? "finished";
       let outcome: Outcome;
       if (call.mode === "advisor") outcome = "advisor";
-      else if (reason === "suspected_scam" || reason === "refused_to_identify" || call.risk.band === "high") outcome = "blocked";
+      else if (reason === "suspected_scam" || reason === "refused_to_identify" || call.decision === "high_risk") outcome = "blocked";
+      else if (call.verification && ["pending", "handed_to_member"].includes(call.verification.status)) outcome = "verifying";
       else outcome = call.message ? "message" : "ended";
       return { content: "Ending call.", patch: {}, handoff: { action: "end", callId: call.callId, reason }, outcome };
     }
@@ -326,8 +390,11 @@ async function executeTool(
     }
 
     case "get_recent_calls": {
-      const refs = await deps.store.listCallRefs(member.memberId, 5);
-      return { content: recentCallsForSpeech(refs.filter((r) => r.mode !== "advisor")), patch: {} };
+      if (!call.pinVerified && !pinMatches(str("pin"), member.memberPinHash)) {
+        return { isError: true, content: "PIN not recognised. Don't share call details. Offer to try once more, or suggest asking family.", patch: {} };
+      }
+      const refs = await deps.store.listCallRefs(member.memberId, 6);
+      return { content: recentCallsForSpeech(refs.filter((r) => r.mode !== "advisor")), patch: { pinVerified: true } };
     }
 
     default:
@@ -335,4 +402,3 @@ async function executeTool(
   }
 }
 
-export { TERMINAL_TOOLS };

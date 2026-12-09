@@ -11,3 +11,5 @@ infra/**/outputs.json
 .env.*
 config/seed.json
 .DS_Store
+app/eval/report.md
+app/eval/results.json

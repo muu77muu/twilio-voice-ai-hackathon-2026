@@ -1,135 +1,117 @@
-# Guardline — Workflows
+# Guardline: Workflows
 
-Guardline is an AI call gatekeeper for people who are vulnerable to phone scams (typically elderly parents or grandparents). Unknown callers are answered by a voice agent that screens them like a sharp, polite receptionist. Legitimate callers get through; scammers get politely shut out; the family is told what happened.
+Guardline is an AI trust intermediary between a vulnerable person and callers whose identity hasn't been established. Its job isn't to guess who's honest. It **resolves uncertainty**: gather the claim, check it against independent sources, verify it through official channels, and coordinate a safe next step with the family, so the protected person never has to make the security decision themselves.
 
-> Naming note: "ScamShield" is the name of Singapore's official government anti-scam suite (app + 1799 helpline). This project uses the working name **Guardline** to avoid confusion, and *points people to* the official 1799 helpline rather than competing with it.
+> Naming note: "ScamShield" is Singapore's official anti-scam suite (app + 1799 helpline). This project is called **Guardline** and points people *to* the official 1799 helpline.
 
 ## Actors
 
 | Actor | Who | Touchpoints |
 |---|---|---|
-| **Member** | The protected person (e.g. Mdm Tan, 74) | Their own phone; can call Guardline for advice |
-| **Guardian** | Family member(s) looking out for the member | SMS alerts + SMS commands, web dashboard |
-| **Caller** | Anyone phoning the member: legit (clinic, delivery, friend) or scammer | Talks to the screening agent |
-| **AI caller** | Another company's automated voice agent | Screened, can prove identity with a verification code |
-| **Guardline line** | A Twilio number in front of the member's phone (member forwards unknown/unanswered calls to it, or publishes it as their contact number) | — |
+| **Member** | The protected person (e.g. Mdm Tan, 74) | Handset with a private number; can call Guardline for advice |
+| **Guardian** | Family members | SMS results and commands (PIN-protected), per-family dashboard |
+| **Caller** | Legit (driver, clinic, bank) or scammer | Talks to the screening agent |
+| **Organisation** | The bank / clinic the caller claims to be from | Receives Guardline's verification call on its *official* number |
+
+## The protected configuration (entry point)
+
+```mermaid
+flowchart LR
+    C[Any caller] -->|dials her public number| P[Public number = Guardline<br/>ported in, or forward-all]
+    P --> G[Guardline screening]
+    G -->|only when allowed| H[Private handset number<br/>never published]
+```
+
+- The member's **public number routes every call to Guardline**: either ported to Twilio, or the old number forwards *all* calls (carriers may pass `ForwardedFrom`, which maps it to the family).
+- Their handset has a **private number only Guardline rings**, so they can't accidentally answer an unscreened call.
+- **Loop guard:** Guardline refuses to dial any number that routes back into Guardline.
+- **Trusted contacts aren't waved through:** caller ID can be spoofed, so a match gives a quick identity check, not a free pass.
 
 ---
 
 ## Main workflows
 
-### M1. Screen an inbound call (core loop)
+### M1. Screen and resolve an inbound call
 
 ```mermaid
 flowchart TD
-    A[Incoming call to Guardline line] --> B{Who is calling?}
-    B -- Member's own phone --> ADV[S1 Advisor mode]
-    B -- On member's allowlist --> D[Dial member directly]
-    B -- On member's blocklist --> X[Polite rejection + hang up<br/>logged as blocked]
-    B -- Protection paused --> D
-    B -- Unknown --> C[Pre-call signals:<br/>community reports, line type,<br/>withheld / foreign caller ID]
-    C --> E[ConversationRelay session:<br/>screening agent greets caller]
-    E --> F[Agent asks: who are you,<br/>which organisation, what is it about,<br/>callback number]
-    F --> G[Each caller turn: rule engine + LLM<br/>assessment update the risk score]
-    G --> H{Decision}
-    H -- Low risk, caller legit --> I[connect_to_member<br/>server re-checks risk]
-    H -- Medium / unclear --> J[take_message]
-    H -- High risk --> K[end_call: polite close,<br/>never confirms member details]
-    I --> L[Whisper summary to member,<br/>then bridge the call]
-    J --> M[Message saved]
-    K --> N[Number added to community reports]
-    L & M & N --> O[M2 Notify family]
+    A[Incoming call] --> B{Who?}
+    B -- Member calling in --> ADV[S1 Advisor mode]
+    B -- Blocklisted --> X[Polite rejection]
+    B -- Everyone else<br/>incl. trusted contacts --> E[Screening agent:<br/>who / organisation / purpose / reference]
+    E --> F[Deterministic layer every turn:<br/>rules, sensitive-category detection,<br/>prompt-injection check]
+    F --> D{Decision state}
+    D -- Verified --> CON[connect_to_member]
+    D -- Lower risk, unverified --> CON
+    D -- Uncertain --> V[verify_claim]
+    D -- High risk --> K[Polite close, alert family]
+    V -- Reference confirmed in-call --> CON
+    V -- Not confirmed --> CB[M2 Verify via official channel<br/>after the call]
+    CON --> W[Whisper to member, bridge call]
 ```
 
-Key rules the agent never breaks:
-- Never reveals anything about the member (address, schedule, bank, whether they live alone, whether they are home).
-- Never transfers a caller whose combined risk is above the connect threshold: the server enforces this even if the model asks to connect.
-- Never accuses. High-risk callers get a neutral close: *"I'm not able to help with that. If this is official, please send a letter. Goodbye."*
-- Speaks in short, natural sentences; can be interrupted at any time (barge-in).
+**Decision states** are computed by code, not by the model:
 
-### M2. Notify the family (post-call)
+| State | Meaning | Allowed actions |
+|---|---|---|
+| Verified | An independent check confirmed the claim | Connect |
+| Lower risk, unverified | No warning signs, nothing sensitive claimed (delivery, friend) | Connect or message |
+| Uncertain | Plausible but unconfirmed, or claims to be a bank / government / insurer / telco | Verify or message. **Never connect** |
+| High risk | Critical request (OTP, transfer, remote access), threats, denial by the organisation | Close politely, alert family |
+
+### M2. Verify a claim through the official channel
 
 ```mermaid
 sequenceDiagram
+    participant Caller
     participant G as Guardline
-    participant Gu as Guardian(s)
-    participant M as Member
-    G->>G: Finalize call (idempotent)
-    alt High risk (blocked)
-        G->>Gu: SMS alert: claimed identity, red flags, score.<br/>Reply BLOCK / TRUST / DETAILS
-        G->>M: SMS: "Guardline stopped a suspected scam call. Real officials never ask for money or OTPs by phone. Unsure? Call 1799."
-    else Message taken
-        G->>M: SMS: who called, why, callback number
-        G->>Gu: SMS summary (if alert level = medium)
-    else Connected
-        G->>Gu: (optional) SMS: connected call from X
-    end
-    G->>G: Dashboard entry updated
+    participant Org as Organisation (official number from directory)
+    participant Fam as Member + family
+    Caller->>G: "Mr Lim, Harbour Bank, unusual transaction, ref HB-9999"
+    G->>G: lookup_organisation → bank (SENSITIVE)
+    G->>G: verify_claim → case register: ref not found
+    G->>Caller: "I'll confirm with Harbour Bank on its official line. Goodbye."
+    G->>Fam: "We're checking with Harbour Bank. Don't call the caller back."
+    G->>Org: Outbound call: "Did you call Mdm Tan about this? Press 1 yes, 2 no, 3 unsure"
+    Org-->>G: presses 2
+    G->>Fam: "Harbour Bank says they did NOT call. Likely scam."
+    G->>G: Decision → High risk, number added to community reports
 ```
 
-### M3. Guardian acts on an alert (SMS commands)
+Verification methods per organisation (from the directory):
+- **Case registry**: the reference is checked in-call (simulated for the demo's fictional bank; in production this would be a bank API).
+- **Callback**: Guardline phones the official number (a real outbound call; in the demo a teammate plays the bank, or a simulated desk answers from the case register).
+- **Member callback**: for organisations without integration, the member and family are texted the *official* contact details. Never the number the caller gave.
 
-| Command | Effect |
-|---|---|
-| `DETAILS` | Full summary of the latest screened call (claimed identity, purpose, red flags) |
-| `TRUST` / `TRUST +6591234567` | Add the last caller (or a number) to the allowlist: next time they ring straight through |
-| `BLOCK` / `BLOCK +6591234567` | Add to the blocklist: rejected immediately |
-| `REMOVE +6591234567` | Remove from allow/blocklist |
-| `PAUSE` / `RESUME` | Turn screening off/on (e.g. while expecting a delivery) |
-| `STATUS` | Protection state + last 3 calls |
-| `HELP` | Command list |
+### M3. Family acts (SMS)
+
+| Command | PIN? | Effect |
+|---|---|---|
+| `DETAILS`, `STATUS`, `HELP` | No | Read-only summaries with evidence |
+| `TRUST [number] <PIN>` | Yes | Trusted contact: quick identity check instead of full screening |
+| `BLOCK [number] <PIN>` | Yes | Rejected immediately |
+| `REMOVE number <PIN>` | Yes | Clear from lists |
+| `PAUSE <PIN>` / `RESUME <PIN>` | Yes | Screening off/on |
 
 ---
 
 ## Secondary workflows
 
-### S1. Advisor mode: "Is this a scam?" (member calls Guardline)
-The member calls the Guardline number from their own phone. The agent switches persona to a calm advisor:
-1. "Did someone call or message you that you're unsure about?"
-2. Listens to the story, asks gentle clarifying questions.
-3. Explains the red flags in plain words, recommends concrete next steps (hang up, don't transfer, don't share OTP, call the bank via the number on the card, call the 1799 ScamShield helpline).
-4. Can tell the member about recent screened calls ("Yes, someone claiming to be from DBS called at 2pm; I didn't put them through").
-5. Offers to alert the family: `notify_guardians` sends an SMS.
+### S1. Advisor mode
+The member calls Guardline: "Someone asked for my OTP, is it a scam?" The agent gives plain-language advice and the organisation's *official* contact (directory lookup), mentions the 1799 helpline, and can text the family. **Reading out call history requires the member's PIN**, because caller ID alone can be spoofed. Demo: press `*` during any call.
 
-*Demo shortcut:* in demo mode a caller can press `*` to switch to advisor mode, so judges can try it from any phone.
+### S2. Community intelligence (corroborated)
+High-risk blocks and organisation denials add the number to a shared report counted by **distinct families**, expiring after 90 days. Corroborated numbers raise risk for everyone; above a threshold they're auto-rejected.
 
-### S2. Verified AI caller (agent-to-agent identity)
-More and more businesses will phone people with AI agents. Guardline treats them as callers that must prove who they are:
-1. Agent asks: "Are you an automated assistant? Please state your organisation and verification code."
-2. `verify_ai_agent(org, code)` checks the **verified agent registry** (seeded: e.g. *Sunrise Clinic*, code `482915`).
-3. Verified → risk capped low (unless a critical red flag appears) → message taken or connected.
-4. Unverified AI caller asking for money/OTP → high risk.
-
-This is the hook to the longer-term vision: replace codes with signed, scoped agent credentials (e.g. Twilio Agent Identity / OAuth tokens).
-
-### S3. Community scam number intelligence
-- Every high-risk outcome increments a shared `REPORT#<number>` counter (across all families).
-- At call start, the count is injected into the agent's context and the risk score.
-- Numbers above the auto-reject threshold are rejected without a conversation.
-
-### S4. Onboarding a family (seed / config)
-For the hackathon a seed script (run by the `seed` stage of the deploy pipeline) creates: the member profile, the Guardline line mapping, guardian phone roles, starter allow/blocklist and the verified agent registry. A self-serve onboarding flow (SMS `JOIN`) is future work.
-
-### S5. Graceful degradation & error handling
+### S3. Graceful degradation
 | Situation | Behaviour |
 |---|---|
-| Caller interrupts the agent | Playback stops; history keeps only what was actually spoken; in-flight generation is cancelled |
-| LLM error / timeout | Agent says it's having trouble, takes a message, ends cleanly |
-| WebSocket / Relay failure (`SessionStatus=failed`) | Action URL plays a fallback message, family is alerted that a call couldn't be screened |
-| Caller hangs up mid-screening | `$disconnect` finalizes the call: alert still sent if risk was elevated |
-| Member doesn't answer the bridged call | Caller hears "they couldn't take your call, I've passed on your message" |
-| Long-winded caller | After ~8 turns the agent wraps up and takes a message |
+| Caller interrupts | Playback stops; in-flight generation cancelled; history keeps only what was heard |
+| LLM error | Apology, message taken, clean end |
+| Relay failure | Fallback message; family told the call couldn't be screened |
+| Caller hangs up mid-screening | Finalized anyway; a pending verification still runs |
+| Organisation doesn't answer | Verification "unresolved"; family gets official contact details |
+| Member doesn't answer bridged call | Caller told details were passed on; member gets SMS |
 
-### S6. Dashboard (guardian / judge view)
-A token-protected web page lists recent screened calls live: time, masked number, claimed identity, purpose, risk meter, outcome, red flags, message and transcript. Judges can watch their own test call land there seconds after hanging up.
-
----
-
-## State per call
-
-```
-CALL#<id>/META      status, from, to, memberId, mode, risk{score,band,flags,llm,rules},
-                    claimedIdentity, purpose, verifiedAgent, outcome, message, activeTurnId
-CALL#<id>/MSG#...   transcript entries (user / assistant, truncated on interrupt)
-MEMBER#<id>/CALLREF#<ts>#<id>   denormalized summary for dashboard + SMS commands
-```
+### S4. Evaluation
+`npm run eval` plays 40 simulated callers (12 legit, 12 scam, 8 ambiguous, 8 adversarial) against the real turn runner and reports interception, legit acceptance, safe resolution of ambiguous calls, policy bypasses and latency.

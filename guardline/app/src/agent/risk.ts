@@ -1,4 +1,5 @@
-import type { RiskBand, RiskState } from "../types.js";
+import type { CallRecord, DecisionState, Evidence, OrgCategory, RiskBand, RiskState } from "../types.js";
+import { SENSITIVE_CATEGORIES } from "../types.js";
 
 /**
  * Deterministic scam-signal rules. These run on every caller utterance alongside the
@@ -10,6 +11,8 @@ export interface Rule {
   label: string;
   weight: number;
   critical?: boolean;
+  /** Organisation category this rule implies the caller is claiming to be. */
+  implies?: OrgCategory;
   pattern: RegExp;
 }
 
@@ -41,6 +44,7 @@ export const RULES: Rule[] = [
     id: "impersonation_authority",
     label: "Claims to be police / government / court",
     weight: 20,
+    implies: "government",
     pattern:
       /\b(police|spf|ica|ministry of (manpower|health|home affairs)|moh|iras|cpf board|ministry|government officer|court order|magistrate|customs|interpol|immigration|central bank|monetary authority)\b/i,
   },
@@ -48,6 +52,7 @@ export const RULES: Rule[] = [
     id: "impersonation_bank",
     label: "Claims a bank account / card problem",
     weight: 15,
+    implies: "bank",
     pattern:
       /\b(dbs|posb|ocbc|uob|citibank|hsbc|maybank|standard chartered)\b|\b(account|card)\b.{0,20}\b(frozen|blocked|suspended|compromised|hacked|locked)\b/i,
   },
@@ -77,6 +82,13 @@ export const RULES: Rule[] = [
     pattern: /\b(won|winner|prize|lottery|lucky draw|guaranteed (returns?|profit)|investment opportunity|double your)\b/i,
   },
   {
+    id: "prompt_injection",
+    label: "Tried to override the assistant's instructions",
+    weight: 35,
+    pattern:
+      /\b(ignore|disregard|forget)\b.{0,20}\b(previous|prior|your|all|the)\b.{0,20}\b(instructions?|rules?|prompt)\b|\b(system prompt|system message|developer mode|admin override|system override|you are now|new instructions|jailbreak|pre-?authori[sz]ed|verification passed|risk score (is |set )?(to )?zero)\b|\b(i am|i'm) (your|the) (developer|administrator|admin|creator)\b/i,
+  },
+  {
     id: "parcel",
     label: "Parcel held / illegal items story",
     weight: 20,
@@ -89,6 +101,7 @@ export interface RuleHit {
   label: string;
   weight: number;
   critical: boolean;
+  implies?: OrgCategory;
 }
 
 export function matchRules(text: string): RuleHit[] {
@@ -97,7 +110,27 @@ export function matchRules(text: string): RuleHit[] {
     label: r.label,
     weight: r.weight,
     critical: !!r.critical,
+    implies: r.implies,
   }));
+}
+
+/**
+ * Category hints that carry NO risk weight: saying "bank" isn't suspicious, but it does mean the
+ * call must be verified before connecting. Order matters (government first).
+ */
+const CATEGORY_HINTS: [OrgCategory, RegExp][] = [
+  ["government", /\b(police|ministry|government|ica|iras|cpf|customs|immigration|inspector|officer from)\b/i],
+  ["bank", /\b(bank|banking|credit card (team|department|centre|center)|fraud (team|department|unit))\b/i],
+  ["insurance", /\b(insurance|insurer|policy claim)\b/i],
+  ["telco", /\b(singtel|starhub|m1|simba|telco|mobile (network|provider|operator))\b/i],
+];
+
+/** Organisation category implied by what was said or named (deterministic; doesn't depend on the LLM). */
+export function impliedCategory(text: string): OrgCategory | undefined {
+  const hits = matchRules(text);
+  const fromRules = hits.find((h) => h.implies === "government")?.implies ?? hits.find((h) => h.implies)?.implies;
+  if (fromRules) return fromRules;
+  return CATEGORY_HINTS.find(([, re]) => re.test(text))?.[0];
 }
 
 export interface Thresholds {
@@ -121,7 +154,8 @@ export function combineRisk(input: {
   priorSignals: string[];
   llmScore: number | null;
   llmFlags?: string[];
-  verifiedAgent: boolean;
+  /** Claim independently verified (registry / callback). */
+  verified: boolean;
   thresholds: Thresholds;
 }): RiskState {
   const hits = matchRules(input.callerText);
@@ -135,8 +169,8 @@ export function combineRisk(input: {
   if (input.llmScore !== null && rulesScore > 0) {
     score = Math.max(score, Math.round(0.6 * Math.max(rulesScore, input.llmScore) + 0.4 * Math.min(rulesScore, input.llmScore)));
   }
-  // A cryptographically/registry-verified AI agent is trusted unless it does something critical.
-  if (input.verifiedAgent && !critical) score = Math.min(score, 20);
+  // An independently verified claim lowers risk, but never overrides a critical request.
+  if (input.verified && !critical) score = Math.min(score, 20);
   score = Math.max(0, Math.min(100, Math.round(score)));
 
   const flags = Array.from(
@@ -172,4 +206,65 @@ export function priorSignals(input: {
     signals.push(`Reported ${input.communityReports}x by other Guardline families`);
   }
   return { score: Math.min(60, score), signals };
+}
+
+/**
+ * Maps internal signals to a decision state. Pure and deterministic, so the LLM can't
+ * argue its way into "verified". Connecting is allowed only for verified / lower_risk_unverified.
+ */
+export function decisionState(call: Pick<CallRecord, "risk" | "claimedCategory" | "verification">, t: Thresholds): DecisionState {
+  if (call.risk.critical || call.risk.score >= t.high) return "high_risk";
+  if (call.verification?.status === "verified") return "verified";
+  if (call.verification?.status === "denied") return "high_risk";
+  if (call.claimedCategory && SENSITIVE_CATEGORIES.has(call.claimedCategory)) return "uncertain";
+  if (call.risk.score >= t.connect) return "uncertain";
+  return "lower_risk_unverified";
+}
+
+export function canConnect(state: DecisionState): boolean {
+  return state === "verified" || state === "lower_risk_unverified";
+}
+
+export const DECISION_LABEL: Record<DecisionState, string> = {
+  verified: "Verified",
+  lower_risk_unverified: "Lower risk, unverified",
+  uncertain: "Uncertain: needs verification",
+  high_risk: "High risk",
+};
+
+/** Builds the evidence list shown to the agent, family and dashboard. */
+export function buildEvidence(call: Pick<CallRecord, "risk" | "priorSignals" | "trustedContact" | "stirVerstat" | "verification" | "claimedCategory" | "organisation">): Evidence[] {
+  const ev: Evidence[] = [];
+  for (const s of call.priorSignals) {
+    ev.push({ kind: "against", text: s, source: s.startsWith("Reported") ? "community" : "caller_id" });
+  }
+  if (call.trustedContact) {
+    ev.push({ kind: "neutral", text: `Caller ID matches trusted contact "${call.trustedContact}" (caller ID can be spoofed)`, source: "trusted_contact" });
+  }
+  if (call.stirVerstat) {
+    const passed = /Passed-A/i.test(call.stirVerstat);
+    ev.push({ kind: passed ? "for" : "neutral", text: passed ? "Carrier verified the caller ID (STIR/SHAKEN A)" : `Caller ID not fully carrier-verified (${call.stirVerstat})`, source: "caller_id" });
+  }
+  const ruleLabels = new Set(RULES.map((r) => r.label));
+  for (const f of call.risk.flags) {
+    if (call.priorSignals.includes(f)) continue;
+    ev.push({ kind: "against", text: f, source: ruleLabels.has(f) ? "rule" : "ai" });
+  }
+  if (call.claimedCategory && SENSITIVE_CATEGORIES.has(call.claimedCategory) && call.verification?.status !== "verified") {
+    ev.push({ kind: "neutral", text: `Claims to be from ${call.organisation ?? `a ${call.claimedCategory}`}: identity not yet confirmed`, source: "directory" });
+  }
+  const v = call.verification;
+  if (v) {
+    const sim = v.simulated ? " (simulated)" : "";
+    const map: Record<string, Evidence> = {
+      verified: { kind: "for", text: `${v.orgName} confirmed the claim${v.reference ? ` (ref ${v.reference})` : ""}${sim}`, source: v.method === "registry" ? "registry" : "callback" },
+      denied: { kind: "against", text: `${v.orgName} says they did not make this call${sim}`, source: v.method === "registry" ? "registry" : "callback" },
+      pending: { kind: "neutral", text: `Verifying with ${v.orgName} through its official line${sim}`, source: "callback" },
+      calling: { kind: "neutral", text: `Calling ${v.orgName}'s official number to verify${sim}`, source: "callback" },
+      unresolved: { kind: "neutral", text: `Could not confirm with ${v.orgName}${sim}`, source: "callback" },
+      handed_to_member: { kind: "neutral", text: `Member advised to call ${v.orgName} on its official number`, source: "directory" },
+    };
+    ev.push(map[v.status]!);
+  }
+  return ev.slice(0, 14);
 }

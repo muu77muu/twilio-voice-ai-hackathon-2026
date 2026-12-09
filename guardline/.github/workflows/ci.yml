@@ -39,6 +39,6 @@ jobs:
           terraform_version: ${{ vars.TF_VERSION || '1.10.5' }}
       - run: terraform fmt -check -recursive infra
       - name: Stub bundles
-        run: for f in voice relayAction smsIncoming dashboard wsConnect wsDisconnect wsMessage; do mkdir -p app/dist/$f && echo 'export const handler=()=>{}' > app/dist/$f/index.mjs; done
+        run: for f in voice relayAction smsIncoming dashboard wsConnect wsDisconnect wsMessage verifyCall; do mkdir -p app/dist/$f && echo 'export const handler=()=>{}' > app/dist/$f/index.mjs; done
       - run: terraform -chdir=infra/${{ matrix.stage }} init -backend=false
       - run: terraform -chdir=infra/${{ matrix.stage }} validate

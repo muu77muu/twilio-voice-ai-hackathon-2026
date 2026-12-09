@@ -1,0 +1,54 @@
+# Runs the simulated-caller evaluation against real Claude and publishes the report.
+# Costs a few cents per run (40 scenarios x a few turns, Haiku-class models).
+name: eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: "Scenario id substring or category (legit | scam | ambiguous | adversarial); empty = all"
+        type: string
+        default: ""
+      repeat:
+        description: Runs per scenario (variance check)
+        type: number
+        default: 1
+
+permissions:
+  contents: read
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    environment: dev
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci
+      - name: Run evaluation
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          FILTER: ${{ inputs.filter }}
+          REPEAT: ${{ inputs.repeat }}
+        run: |
+          ARGS="--repeat ${REPEAT:-1}"
+          [ -n "$FILTER" ] && ARGS="$ARGS --filter $FILTER"
+          npm run eval -- $ARGS
+      - name: Publish summary
+        if: always()
+        run: '[ -f eval/report.md ] && sed -n "1,25p" eval/report.md >> "$GITHUB_STEP_SUMMARY" || true'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-report
+          path: |
+            app/eval/report.md
+            app/eval/results.json
